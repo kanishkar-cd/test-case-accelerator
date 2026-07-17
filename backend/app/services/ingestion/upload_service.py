@@ -2,13 +2,39 @@ import shutil
 import stat
 import uuid
 import zipfile
+from io import SEEK_END, SEEK_SET
 from pathlib import Path
 
 from fastapi import UploadFile
 
+from app.core.config import settings
 from app.database.models.project import Project, ProjectSourceType, ProjectStatus
 from app.database.repositories.project_repository import ProjectRepository
 from app.services.ingestion.storage_service import StorageService
+
+
+class ZipUploadLimitError(zipfile.BadZipFile):
+    """Base exception for ZIP uploads that exceed configured safety limits."""
+
+
+class UploadSizeLimitError(ZipUploadLimitError):
+    """Raised when the uploaded archive is too large."""
+
+
+class ZipEntryCountLimitError(ZipUploadLimitError):
+    """Raised when an archive contains too many entries."""
+
+
+class ZipTotalSizeLimitError(ZipUploadLimitError):
+    """Raised when an archive's total uncompressed size is too large."""
+
+
+class ZipFileSizeLimitError(ZipUploadLimitError):
+    """Raised when an individual archived file is too large."""
+
+
+class ZipCompressionRatioLimitError(ZipUploadLimitError):
+    """Raised when an archived file has an unsafe compression ratio."""
 
 
 class UploadService:
@@ -28,6 +54,7 @@ class UploadService:
         name: str,
         description: str | None = None,
     ) -> Project:
+        self._validate_upload_size(uploaded_file)
         self._validate_zip(uploaded_file)
 
         project_id = uuid.uuid4()
@@ -53,6 +80,19 @@ class UploadService:
         except Exception as error:
             self._cleanup_project_directory(project_id, error)
             raise
+
+    @staticmethod
+    def _validate_upload_size(uploaded_file: UploadFile) -> None:
+        uploaded_file.file.seek(0, SEEK_END)
+        upload_size = uploaded_file.file.tell()
+        uploaded_file.file.seek(0, SEEK_SET)
+
+        if upload_size > settings.max_upload_size_bytes:
+            raise UploadSizeLimitError(
+                "Uploaded archive size "
+                f"({upload_size} bytes) exceeds the configured limit "
+                f"({settings.max_upload_size_bytes} bytes)"
+            )
 
     @staticmethod
     def _validate_zip(uploaded_file: UploadFile) -> None:
@@ -82,8 +122,50 @@ class UploadService:
         destination: Path,
     ) -> None:
         resolved_destination = destination.resolve()
+        members = archive.infolist()
 
-        for member in archive.infolist():
+        if len(members) > settings.max_zip_entries:
+            raise ZipEntryCountLimitError(
+                f"Archive entry count ({len(members)}) exceeds the configured limit "
+                f"({settings.max_zip_entries})"
+            )
+
+        total_uncompressed_size = 0
+
+        for member in members:
+            total_uncompressed_size += member.file_size
+            if (
+                total_uncompressed_size
+                > settings.max_zip_total_uncompressed_size_bytes
+            ):
+                raise ZipTotalSizeLimitError(
+                    "Archive total uncompressed size "
+                    f"({total_uncompressed_size} bytes) exceeds the configured limit "
+                    f"({settings.max_zip_total_uncompressed_size_bytes} bytes)"
+                )
+
+            if member.file_size > settings.max_zip_file_uncompressed_size_bytes:
+                raise ZipFileSizeLimitError(
+                    f"Archive member {member.filename!r} uncompressed size "
+                    f"({member.file_size} bytes) exceeds the configured limit "
+                    f"({settings.max_zip_file_uncompressed_size_bytes} bytes)"
+                )
+
+            if member.file_size > 0:
+                if member.compress_size == 0:
+                    raise ZipCompressionRatioLimitError(
+                        f"Archive member {member.filename!r} has an invalid "
+                        "compression ratio"
+                    )
+
+                compression_ratio = member.file_size / member.compress_size
+                if compression_ratio > settings.max_zip_compression_ratio:
+                    raise ZipCompressionRatioLimitError(
+                        f"Archive member {member.filename!r} compression ratio "
+                        f"({compression_ratio:.2f}) exceeds the configured limit "
+                        f"({settings.max_zip_compression_ratio:.2f})"
+                    )
+
             normalized_name = member.filename.replace("\\", "/")
             member_path = Path(normalized_name)
             resolved_member = (resolved_destination / member_path).resolve()
