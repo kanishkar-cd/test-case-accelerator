@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, PostgresDsn, RedisDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -24,6 +25,7 @@ class Settings(BaseSettings):
     )
     redis_url: RedisDsn = Field(default="redis://localhost:6379/0")
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
+    storage_root: Path = Field(default=Path("storage/projects"))
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:3000",
