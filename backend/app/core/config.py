@@ -1,0 +1,40 @@
+from functools import lru_cache
+
+from pydantic import Field, PostgresDsn, RedisDsn, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        validate_default=True,
+    )
+
+    app_name: str = "Test Case Accelerator"
+    app_version: str = "0.1.0"
+    debug: bool = False
+    database_url: PostgresDsn = Field(
+        default=(
+            "postgresql+psycopg://postgres:postgres@localhost:5432/"
+            "test_case_accelerator"
+        )
+    )
+    redis_url: RedisDsn = Field(default="redis://localhost:6379/0")
+    openai_api_key: SecretStr | None = Field(default=None, repr=False)
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:3000",
+            "http://localhost:5173",
+        ]
+    )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()
