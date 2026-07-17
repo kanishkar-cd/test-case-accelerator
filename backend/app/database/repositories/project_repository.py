@@ -74,8 +74,9 @@ class ProjectRepository:
 
     def _commit_and_refresh(self, project: Project) -> None:
         try:
-            self._session.commit()
+            self._session.flush()
             self._session.refresh(project)
+            self._session.commit()
         except SQLAlchemyError:
             self._session.rollback()
             raise

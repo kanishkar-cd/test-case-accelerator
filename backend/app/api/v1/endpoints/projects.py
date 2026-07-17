@@ -16,8 +16,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.dependencies.project import (
     GitHubCloneServiceDependency,
+    ProjectDeletionServiceDependency,
     ProjectRepositoryDependency,
-    StorageServiceDependency,
     UploadServiceDependency,
 )
 from app.schemas.project import (
@@ -26,6 +26,7 @@ from app.schemas.project import (
     ProjectResponse,
 )
 from app.services.ingestion.github_clone_service import GitHubCloneError
+from app.services.ingestion.project_deletion_service import ProjectDeletionError
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -157,27 +158,23 @@ def list_projects(
 )
 def delete_project(
     project_id: uuid.UUID,
-    project_repository: ProjectRepositoryDependency,
-    storage_service: StorageServiceDependency,
+    deletion_service: ProjectDeletionServiceDependency,
 ) -> Response:
     try:
-        project = project_repository.delete(project_id)
+        deleted = deletion_service.delete_project(project_id)
     except SQLAlchemyError as error:
         _raise_database_error(error)
+    except (OSError, ProjectDeletionError, ValueError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Project deletion could not be completed consistently",
+        ) from error
 
-    if project is None:
+    if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found",
         )
-
-    try:
-        storage_service.delete_project_directory(project_id)
-    except OSError as error:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Project was deleted but its storage could not be removed",
-        ) from error
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
