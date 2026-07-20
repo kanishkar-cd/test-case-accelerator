@@ -26,7 +26,7 @@ class AnalysisStatus(Base):
     __tablename__ = "analysis_status"
 
     id: uuid.UUID = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    run_id: uuid.UUID = Column(UUID(as_uuid=True), ForeignKey('dependency_runs.id'), nullable=False)  # FK to DependencyRun.id
+    run_id: uuid.UUID = Column(UUID(as_uuid=True), ForeignKey('dependency_runs.id', ondelete="CASCADE"), nullable=False)
     step: String = Column(String, nullable=False)
     status: String = Column(
         Enum("pending", "running", "completed", "failed", name="step_status"),

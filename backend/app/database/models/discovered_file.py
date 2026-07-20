@@ -26,8 +26,8 @@ class DiscoveredFile(Base):
     __tablename__ = "discovered_files"
 
     id: uuid.UUID = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    run_id: uuid.UUID = Column(UUID(as_uuid=True), ForeignKey('dependency_runs.id'), nullable=False)
-    path: str = Column(String, nullable=False)
+    run_id: uuid.UUID = Column(UUID(as_uuid=True), ForeignKey('dependency_runs.id', ondelete="CASCADE"), nullable=False)
+    path: str = Column(String(2048), nullable=False)
     language: String = Column(String, nullable=False)
     is_entry_point: bool = Column(Boolean, default=False, nullable=False)
     imports: JSON = Column(JSON, nullable=True)

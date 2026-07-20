@@ -1,8 +1,16 @@
+import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 
 from app.core.config import settings
+
+
+def _remove_readonly(func, path, _):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
 
 
 class StorageService:
@@ -36,7 +44,7 @@ class StorageService:
             return False
 
         try:
-            shutil.rmtree(project_directory)
+            shutil.rmtree(project_directory, onerror=_remove_readonly)
         except FileNotFoundError:
             return False
 
@@ -85,7 +93,7 @@ class StorageService:
         if staged_directory.resolve(strict=False) != expected_staged_directory:
             raise ValueError("Invalid staged project storage directory")
 
-        shutil.rmtree(staged_directory)
+        shutil.rmtree(staged_directory, onerror=_remove_readonly)
 
     def _deletion_staging_directory(self, project_id: uuid.UUID) -> Path:
         staged_directory = self._storage_root / f".deleting-{project_id}"

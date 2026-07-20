@@ -29,4 +29,12 @@ class LanguageDetector:
         Returns:
             A ``SupportedLanguage`` value.
         """
-        raise NotImplementedError
+        extension = Path(file_path).suffix.lower()
+        return {
+            ".py": "python",
+            ".java": "java",
+            ".js": "javascript",
+            ".jsx": "javascript",
+            ".ts": "typescript",
+            ".tsx": "typescript",
+        }.get(extension, "unknown")

@@ -29,3 +29,5 @@ class FileMetadata(BaseModel):
     imports: List[str] = Field(default_factory=list, description="Import statements found in the file")
     classes: List[str] = Field(default_factory=list, description="Class names defined in the file")
     functions: List[str] = Field(default_factory=list, description="Function names defined in the file")
+
+    model_config = {"from_attributes": True}

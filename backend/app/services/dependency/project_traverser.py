@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, List
 
+from .utils import is_source_file
+
 
 class ProjectTraverser:
     """Utility that walks a project directory and returns file paths.
@@ -30,4 +32,13 @@ class ProjectTraverser:
 
         Returns an iterator of :class:`pathlib.Path` objects.
         """
-        raise NotImplementedError
+        root = Path(root_path).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Project source directory not found: {root}")
+
+        for path in sorted(root.rglob("*")):
+            relative_path = path.relative_to(root)
+            if path.is_file() and is_source_file(path) and not any(
+                relative_path.match(pattern) for pattern in self.ignore_patterns
+            ):
+                yield path

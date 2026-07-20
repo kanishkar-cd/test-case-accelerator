@@ -1,65 +1,81 @@
-# backend/app/services/dependency/dependency_service.py
-"""Dependency Service module.
-
-Provides the orchestrating service that ties together all the discovery
-sub‑components for Stage 2. The concrete implementation will be added later.
-"""
+"""Orchestration for Stage 2 dependency discovery."""
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
-from typing import List
 
-# Import sub‑components – they will be implemented in sibling modules.
-from .project_traverser import ProjectTraverser
-from .language_detector import LanguageDetector
-from .entrypoint_detector import EntrypointDetector
-from .import_resolver import ImportResolver
-from .dependency_graph import DependencyGraph
+from app.database.models.dependency import DependencyRun
+from app.database.models.project import ProjectStatus
+from app.database.repositories.dependency_repository import DependencyRepository
+from app.database.repositories.project_repository import ProjectRepository
+from app.services.ingestion.storage_service import StorageService
+
 from .backend_filter import BackendFilter
+from .dependency_graph import DependencyGraph
+from .import_resolver import ImportResolver
 from .metadata_service import MetadataService
+from .project_traverser import ProjectTraverser
 
 
 class DependencyService:
-    """High‑level service coordinating the discovery pipeline.
-
-    The service receives the various helper objects via dependency injection.
-    ``run`` will be the entry point for the pipeline.
-    """
-
     def __init__(
         self,
+        project_repository: ProjectRepository,
+        dependency_repository: DependencyRepository,
+        storage_service: StorageService,
         traverser: ProjectTraverser,
-        language_detector: LanguageDetector,
-        entrypoint_detector: EntrypointDetector,
         import_resolver: ImportResolver,
         graph_builder: DependencyGraph,
         backend_filter: BackendFilter,
         metadata_service: MetadataService,
     ) -> None:
-        """Store injected collaborators.
+        self._project_repository = project_repository
+        self._dependency_repository = dependency_repository
+        self._storage_service = storage_service
+        self._traverser = traverser
+        self._import_resolver = import_resolver
+        self._graph_builder = graph_builder
+        self._backend_filter = backend_filter
+        self._metadata_service = metadata_service
 
-        Args:
-            traverser: Component that walks the filesystem.
-            language_detector: Detects the programming language of a file.
-            entrypoint_detector: Finds entry‑point files.
-            import_resolver: Resolves import statements to absolute paths.
-            graph_builder: Builds the dependency graph.
-            backend_filter: Filters out non‑backend files.
-            metadata_service: Generates per‑file metadata.
-        """
-        self.traverser = traverser
-        self.language_detector = language_detector
-        self.entrypoint_detector = entrypoint_detector
-        self.import_resolver = import_resolver
-        self.graph_builder = graph_builder
-        self.backend_filter = backend_filter
-        self.metadata_service = metadata_service
+    def run(self, project_id: uuid.UUID) -> DependencyRun | None:
+        project = self._project_repository.get_by_id(project_id)
+        if project is None:
+            return None
 
-    def run(self, project_path: str) -> None:
-        """Execute the full discovery pipeline for *project_path*.
+        project_directory = self._storage_service.get_project_directory(project_id)
+        if Path(project.storage_path).resolve() != project_directory:
+            raise ValueError("Project storage path does not match managed storage")
+        source_directory = project_directory / "source"
 
-        The concrete steps will be implemented in later commits.
-        """
-        raise NotImplementedError
+        run = self._dependency_repository.create_run(
+            project_id=project.id,
+            project_path=str(source_directory),
+        )
+        try:
+            self._project_repository.update_status(
+                project.id,
+                ProjectStatus.PROCESSING,
+            )
+            files = self._backend_filter.filter(list(self._traverser.scan(source_directory)))
+            metadata = self._metadata_service.generate(files)
+            edges = [
+                (str(file_path), str(resolved_path))
+                for file_path in files
+                for _, resolved_path in self._import_resolver.resolve(
+                    file_path, project_root=source_directory
+                )
+                if resolved_path is not None
+            ]
+            self._graph_builder.add_edges(edges)
+            self._dependency_repository.complete(run, metadata)
+            self._project_repository.update_status(project.id, ProjectStatus.READY)
+        except Exception:
+            self._dependency_repository.fail(run)
+            self._project_repository.update_status(project.id, ProjectStatus.FAILED)
+            raise
+        return run
 
+    def get_run(self, run_id: uuid.UUID) -> DependencyRun | None:
+        return self._dependency_repository.get_by_id(run_id)

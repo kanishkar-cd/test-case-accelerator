@@ -11,6 +11,8 @@ from enum import Enum as PyEnum
 from pydantic import BaseModel, Field
 from uuid import UUID
 
+from app.schemas.file_metadata import FileMetadata
+
 class AnalysisStatusEnum(str, PyEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -37,3 +39,11 @@ class DependencyResponse(BaseModel):
 
     run_id: UUID = Field(..., description="Unique identifier of the discovery run")
     status: AnalysisStatusEnum = Field(..., description="Current status of the run (pending, running, completed, failed)")
+
+    model_config = {"from_attributes": True}
+
+
+class DependencyRunDetail(DependencyResponse):
+    project_id: UUID
+    project_path: str
+    files: list[FileMetadata]

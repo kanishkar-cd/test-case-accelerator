@@ -29,14 +29,14 @@ class DependencyGraph:
         Args:
             edges: List of tuple pairs where each element is a file path.
         """
-        raise NotImplementedError
+        self.graph.add_edges_from(edges)
 
     def detect_cycles(self) -> List[List[str]]:
         """Return a list of cycles detected in the graph.
 
         Each cycle is represented as an ordered list of file paths.
         """
-        raise NotImplementedError
+        return [list(cycle) for cycle in nx.simple_cycles(self.graph)]
 
     def to_adjacency_dict(self) -> dict[str, List[str]]:
         """Serialize the graph to an adjacency‑list dictionary.
@@ -44,4 +44,7 @@ class DependencyGraph:
         Returns:
             ``{source: [target, ...], ...}``
         """
-        raise NotImplementedError
+        return {
+            str(node): [str(target) for target in self.graph.successors(node)]
+            for node in self.graph.nodes
+        }

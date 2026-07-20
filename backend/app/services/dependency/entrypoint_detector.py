@@ -31,4 +31,8 @@ class EntrypointDetector:
         Returns:
             List of paths that match known entry‑point patterns.
         """
-        raise NotImplementedError
+        names = {
+            "app.py", "main.py", "manage.py", "server.py", "index.js",
+            "index.ts", "server.js", "server.ts", "Application.java",
+        }
+        return [path for path in files if path.name in names]

@@ -17,7 +17,9 @@ def is_source_file(file_path: str | Path) -> bool:
     The concrete implementation (extension checks, etc.) will be added
     later.
     """
-    raise NotImplementedError
+    return Path(file_path).suffix.lower() in {
+        ".py", ".java", ".js", ".jsx", ".ts", ".tsx"
+    }
 
 
 def normalize_path(file_path: str | Path) -> Path:
@@ -25,7 +27,7 @@ def normalize_path(file_path: str | Path) -> Path:
 
     Placeholder for future path‑normalisation logic.
     """
-    raise NotImplementedError
+    return Path(file_path).expanduser().resolve()
 
 
 def chunk_iterable(iterable: Iterable, size: int) -> List[Iterable]:
@@ -33,4 +35,7 @@ def chunk_iterable(iterable: Iterable, size: int) -> List[Iterable]:
 
     Used for batch DB inserts. Implementation pending.
     """
-    raise NotImplementedError
+    if size <= 0:
+        raise ValueError("Chunk size must be positive")
+    items = list(iterable)
+    return [items[index : index + size] for index in range(0, len(items), size)]
