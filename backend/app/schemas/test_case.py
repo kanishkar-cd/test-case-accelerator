@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+from typing import List, Optional
+
+from pydantic import BaseModel, Field, validator
+
+from .enums import Category, Priority, Severity
+
+
+class TestCase(BaseModel):
+    """Pydantic model representing a single generated test case.
+
+    All fields are required unless otherwise noted. The model uses ``str``
+    subclasses for enumerated values to ensure JSON serialisation works out of the
+    box.
+    """
+
+    id: str = Field(..., description="Unique identifier for the test case")
+    title: str = Field(..., description="Short human‑readable title")
+    description: str = Field(..., description="Detailed description of the test scenario")
+    category: Category = Field(..., description="Test case category")
+    priority: Priority = Field(..., description="Business priority of the test case")
+    severity: Severity = Field(..., description="Technical severity of the defect if it occurs")
+    preconditions: List[str] = Field(default_factory=list, description="List of pre‑conditions")
+    steps: List[str] = Field(..., description="Ordered list of test steps")
+    expected_results: List[str] = Field(..., description="Expected outcome for each step")
+    requirement_ids: List[str] = Field(default_factory=list, description="Related requirement identifiers")
+    business_rule_ids: List[str] = Field(default_factory=list, description="Related business rule identifiers")
+    traceability: Optional[dict] = Field(default=None, description="Optional traceability metadata")
+
+    @validator("steps", "expected_results")
+    def non_empty_lists(cls, v: List[str]):
+        if not v:
+            raise ValueError("List must contain at least one element")
+        return v
+
+    @validator("title")
+    def title_not_empty(cls, v: str):
+        if not v.strip():
+            raise ValueError("Title cannot be empty")
+        return v
