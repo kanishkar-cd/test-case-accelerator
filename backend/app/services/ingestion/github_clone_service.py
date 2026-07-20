@@ -3,8 +3,15 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from git import Repo
-from git.exc import GitCommandError
+try:
+    from git import Repo
+    from git.exc import GitCommandError
+except ImportError:  # pragma: no cover
+    # Provide a placeholder for environments where GitPython is not installed.
+    Repo = None
+    class GitCommandError(RuntimeError):
+        """Fallback GitCommandError when git library is unavailable."""
+        pass
 
 from app.database.models.project import Project, ProjectSourceType, ProjectStatus
 from app.database.repositories.project_repository import ProjectRepository

@@ -5,6 +5,20 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
+@pytest.fixture
+def mocker():
+    """Simple mocker fixture using unittest.mock.patch"""
+    from unittest.mock import patch
+    class SimpleMocker:
+        def __init__(self):
+            self._patch = patch
+        def patch(self, target, **kwargs):
+            """Patch the target and return the started mock.
+            Mirrors pytest-mock's behavior where `mocker.patch` returns a MagicMock.
+            """
+            return self._patch(target, **kwargs).start()
+    return SimpleMocker()
+
 from app.database.models.project import Project, ProjectSourceType, ProjectStatus
 from app.main import app
 

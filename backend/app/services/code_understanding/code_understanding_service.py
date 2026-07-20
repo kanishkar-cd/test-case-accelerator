@@ -109,10 +109,20 @@ class CodeUnderstandingService:
                 discovered_files=dependency_run.files,
             )
             result = self._agent.analyze(context)
+            # ---- Stage 4 integration ----
+            from app.agents.test_generation.test_generation_agent import TestGenerationAgent
+            test_gen_agent = TestGenerationAgent()
+            # Convert Stage 3 result to plain dict for the agent
+            stage3_payload = result.model_dump(mode="json")
+            stage4_output = test_gen_agent.generate(stage3_payload)
+            # Append Stage 4 output to the payload
+            stage3_payload["test_generation"] = stage4_output
             return self._code_understanding_repository.complete(
                 run,
-                result.model_dump(mode="json"),
+                stage3_payload,
             )
+            # --------------------------------
+            # --------------------------------
         except Exception as error:
             self._code_understanding_repository.fail(
                 run,
