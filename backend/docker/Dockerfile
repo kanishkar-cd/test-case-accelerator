@@ -5,8 +5,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd --system app \
-    && useradd --system --gid app --create-home app
+RUN apt-get update \
+    && apt-get install --no-install-recommends --yes git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system app \
+    && useradd --system --gid app --create-home app \
+    && install --directory --owner=app --group=app --mode=0750 /app/storage/projects
 
 COPY --chown=app:app requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
