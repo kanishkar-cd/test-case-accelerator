@@ -5,7 +5,10 @@ from unittest.mock import Mock
 import pytest
 
 from app.database.models.project import ProjectStatus
-from app.services.dependency.dependency_service import DependencyService
+from app.services.dependency.dependency_service import (
+    DependencyService,
+    NoSupportedSourceFilesError,
+)
 from app.services.ingestion.storage_service import StorageService
 
 
@@ -99,6 +102,52 @@ def test_run_is_failed_when_processing_status_update_fails(tmp_path: Path) -> No
     with pytest.raises(RuntimeError, match="database error"):
         service.run(project_id)
 
+    dependency_repository.fail.assert_called_once_with(run)
+    assert project_repository.update_status.call_args_list[-1].args == (
+        project_id,
+        ProjectStatus.FAILED,
+    )
+
+
+def test_run_fails_when_no_supported_source_files_are_found(
+    tmp_path: Path,
+) -> None:
+    project_id = uuid.uuid4()
+    storage = StorageService(tmp_path)
+    project_directory = storage.create_project_directory(project_id)
+    source_directory = project_directory / "source"
+    source_directory.mkdir()
+    readme = source_directory / "README"
+    readme.write_text("Hello World!\n", encoding="utf-8")
+
+    project_repository = Mock()
+    project_repository.get_by_id.return_value = Mock(
+        id=project_id,
+        storage_path=str(project_directory),
+    )
+    dependency_repository = Mock()
+    run = Mock()
+    dependency_repository.create_run.return_value = run
+    metadata_service = Mock()
+    service = DependencyService(
+        project_repository=project_repository,
+        dependency_repository=dependency_repository,
+        storage_service=storage,
+        traverser=Mock(scan=Mock(return_value=[readme])),
+        import_resolver=Mock(),
+        graph_builder=Mock(),
+        backend_filter=Mock(filter=Mock(return_value=[])),
+        metadata_service=metadata_service,
+    )
+
+    with pytest.raises(
+        NoSupportedSourceFilesError,
+        match="No supported source files",
+    ):
+        service.run(project_id)
+
+    metadata_service.generate.assert_not_called()
+    dependency_repository.complete.assert_not_called()
     dependency_repository.fail.assert_called_once_with(run)
     assert project_repository.update_status.call_args_list[-1].args == (
         project_id,

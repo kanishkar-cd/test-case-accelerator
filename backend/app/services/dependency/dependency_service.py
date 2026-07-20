@@ -18,6 +18,10 @@ from .metadata_service import MetadataService
 from .project_traverser import ProjectTraverser
 
 
+class NoSupportedSourceFilesError(ValueError):
+    """Raised when Stage 2 finds no source files it can analyze."""
+
+
 class DependencyService:
     def __init__(
         self,
@@ -59,6 +63,10 @@ class DependencyService:
                 ProjectStatus.PROCESSING,
             )
             files = self._backend_filter.filter(list(self._traverser.scan(source_directory)))
+            if not files:
+                raise NoSupportedSourceFilesError(
+                    "No supported source files were found in the repository."
+                )
             metadata = self._metadata_service.generate(files)
             edges = [
                 (str(file_path), str(resolved_path))

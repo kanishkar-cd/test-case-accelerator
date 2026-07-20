@@ -7,6 +7,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.dependencies.dependency import DependencyServiceDependency
 from app.schemas.dependency import DependencyResponse, DependencyRunDetail
+from app.services.dependency.dependency_service import (
+    NoSupportedSourceFilesError,
+)
 
 router = APIRouter(tags=["dependencies"])
 
@@ -22,6 +25,11 @@ def discover_dependencies(
 ) -> DependencyResponse:
     try:
         run = dependency_service.run(project_id)
+    except NoSupportedSourceFilesError as error:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            str(error),
+        ) from error
     except FileNotFoundError as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
     except ValueError as error:
