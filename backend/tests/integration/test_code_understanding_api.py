@@ -276,3 +276,68 @@ def test_openapi_exposes_independent_and_pipeline_routes(client) -> None:
     assert "/projects/{project_id}/generate-test-cases" in paths
     assert "/projects/{project_id}/verify-test-cases" in paths
     assert "/projects/{project_id}/pipeline" in paths
+    assert "/projects/{project_id}/evaluate-test-quality" in paths
+    assert "/projects/{project_id}/optimize-test-quality" in paths
+
+
+def test_evaluate_test_quality_endpoint_returns_stage_six_result(client) -> None:
+    project_id, run_id = uuid.uuid4(), uuid.uuid4()
+    service = Mock()
+    service.evaluate_test_quality.return_value = {
+        "overall_score": 95,
+        "dimension_scores": {
+            "coverage": 95,
+            "correctness": 95,
+            "traceability": 95,
+            "completeness": 95,
+            "duplicates": 100,
+            "maintainability": 95,
+            "category_coverage": 90,
+        },
+        "recommendations": [],
+        "feedback": {
+            "weak_dimensions": [],
+            "improve_test_case_ids": [],
+            "replace_test_case_ids": [],
+            "missing_categories": [],
+            "instructions": [],
+        },
+        "threshold_met": True,
+        "iteration": 1,
+    }
+    app.dependency_overrides[get_code_understanding_service] = lambda: service
+    test_case = {
+        "id": "TC-1",
+        "title": "Test",
+        "description": "Test",
+        "category": "functional",
+        "priority": "medium",
+        "severity": "minor",
+        "steps": ["Act"],
+        "expected_results": ["Success"],
+    }
+
+    response = client.post(
+        f"/projects/{project_id}/evaluate-test-quality",
+        json={
+            "code_understanding_run_id": str(run_id),
+            "test_cases": [test_case],
+            "verification": {
+                "results": [
+                    {
+                        "test_case_id": "TC-1",
+                        "status": "Verified",
+                        "confidence": 0.9,
+                        "evidence": [],
+                        "findings": [],
+                    }
+                ],
+                "summary": {"verified": 1, "partial": 0, "failed": 0},
+                "total_verified": 1,
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["overall_score"] == 95
+    service.evaluate_test_quality.assert_called_once()

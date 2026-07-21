@@ -28,4 +28,7 @@ class PromptBuilder:
             stage3_payload: Structured Code Understanding JSON from Stage 3.
             categories: List of category names that the LLM must address.
         """
-        return self.template.render(payload=stage3_payload, categories=categories)
+        payload = stage3_payload
+        if "stage3_context" not in payload:
+            payload = {"stage3_context": stage3_payload}
+        return self.template.render(payload=payload, categories=categories)

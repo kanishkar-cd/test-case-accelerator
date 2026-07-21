@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import uuid
+import logging
 from pathlib import Path
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.code_understanding.agent import (
     CodeUnderstandingAgent,
@@ -13,6 +16,9 @@ from app.agents.code_understanding.agent import (
 from app.agents.test_generation.test_generation_agent import TestGenerationAgent
 from app.agents.semantic_verification.agent import TestVerificationAgent
 from app.schemas.test_case import TestCase
+from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
+from app.agents.quality_evaluation.agent import TestQualityEvaluationAgent
+from app.services.quality_loop_service import QualityLoopService
 from app.database.models.code_understanding import CodeUnderstandingRun
 from app.database.repositories.code_understanding_repository import (
     CodeUnderstandingRepository,
@@ -21,6 +27,8 @@ from app.database.repositories.dependency_repository import DependencyRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.prompts.code_understanding import PROMPT_VERSION
 from app.services.ingestion.storage_service import StorageService
+
+logger = logging.getLogger(__name__)
 
 
 class CodeUnderstandingError(RuntimeError):
@@ -67,6 +75,9 @@ class CodeUnderstandingService:
         max_total_characters: int = 10_000,
         test_generation_agent: TestGenerationAgent | None = None,
         test_verification_agent: TestVerificationAgent | None = None,
+        quality_evaluation_agent: TestQualityEvaluationAgent | None = None,
+        quality_loop_service: QualityLoopService | None = None,
+        quality_threshold: float = 90,
     ) -> None:
         if max_file_characters <= 0 or max_total_characters <= 0:
             raise ValueError("Code-understanding context limits must be positive")
@@ -78,6 +89,9 @@ class CodeUnderstandingService:
         self._agent = agent
         self._test_generation_agent = test_generation_agent
         self._test_verification_agent = test_verification_agent
+        self._quality_evaluation_agent = quality_evaluation_agent
+        self._quality_loop_service = quality_loop_service
+        self._quality_threshold = quality_threshold
         self._model_name = model_name
         self._prompt_version = prompt_version
         self._max_file_characters = max_file_characters
@@ -158,7 +172,25 @@ class CodeUnderstandingService:
             # Append Stage 4 output to the payload
             if stage4_output is not None:
                 stage3_payload["test_generation"] = stage4_output
-                if self._test_verification_agent is not None:
+                if self._quality_loop_service is not None:
+                    quality = self._quality_loop_service.run(
+                        result.model_dump(mode="json"),
+                        [item.model_dump(mode="json") for item in context.files],
+                        stage4_output,
+                    )
+                    stage3_payload["test_generation"] = (
+                        quality.test_generation.model_dump(mode="json")
+                    )
+                    stage3_payload["test_verification"] = (
+                        quality.test_verification.model_dump(mode="json")
+                    )
+                    stage3_payload["quality_evaluation"] = (
+                        quality.quality_evaluation.model_dump(mode="json")
+                    )
+                    stage3_payload["quality_optimization"] = quality.model_dump(
+                        mode="json"
+                    )
+                elif self._test_verification_agent is not None:
                     stage3_payload["test_verification"] = (
                         self._test_verification_agent.verify(
                             stage4_output["generated_test_cases"],
@@ -229,6 +261,105 @@ class CodeUnderstandingService:
             [item.model_dump(mode="json") for item in context.files],
         )
 
+    def evaluate_test_quality(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+        test_cases: list[TestCase],
+        verification: dict,
+        *,
+        threshold: float | None = None,
+    ) -> QualityEvaluation:
+        stage3_payload, _ = self._load_stage3_artifact(
+            project_id, code_understanding_run_id
+        )
+        if self._quality_evaluation_agent is None:
+            raise CodeUnderstandingRunNotReadyError(
+                "Test quality evaluation is not configured"
+            )
+        return self._quality_evaluation_agent.evaluate(
+            test_cases,
+            verification,
+            stage3_payload,
+            threshold=self._quality_threshold if threshold is None else threshold,
+            iteration=1,
+        )
+
+    def optimize_test_quality(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+        test_cases: list[TestCase],
+        verification: dict,
+    ) -> QualityLoopResult:
+        """Run the independent Stage 6 optimization loop from supplied Stage 5 data."""
+        operation = "CodeUnderstandingRepository.get_by_id"
+        try:
+            stage3_payload, run = self._load_stage3_artifact(
+                project_id, code_understanding_run_id
+            )
+            if self._quality_loop_service is None:
+                raise CodeUnderstandingRunNotReadyError(
+                    "Test quality optimization is not configured"
+                )
+            operation = "DependencyRepository.get_by_id/load_files"
+            source_files = self._load_source_files(project_id, run)
+            categories = len({case.category for case in test_cases})
+            generation = {
+                "generated_test_cases": [
+                    case.model_dump(mode="json") for case in test_cases
+                ],
+                "coverage_summary": {
+                    "requirement_coverage": 0.0,
+                    "category_coverage": round(categories / 9 * 100, 2),
+                },
+                "total_generated": len(test_cases),
+                "total_after_deduplication": len(test_cases),
+            }
+            operation = "QualityLoopService.run"
+            optimized = self._quality_loop_service.run(
+                stage3_payload,
+                source_files,
+                generation,
+                initial_verification=verification,
+            )
+            operation = "CodeUnderstandingRepository.save_quality_optimization"
+            self._code_understanding_repository.save_quality_optimization(
+                run, optimized.model_dump(mode="json")
+            )
+            return optimized
+        except SQLAlchemyError:
+            logger.exception(
+                "Stage 6 database failure service=CodeUnderstandingService.%s "
+                "operation=%s entity=CodeUnderstandingRun entity_id=%s",
+                "optimize_test_quality",
+                operation,
+                code_understanding_run_id,
+            )
+            raise
+
+    def _load_source_files(
+        self, project_id: uuid.UUID, run: CodeUnderstandingRun
+    ) -> list[dict]:
+        project = self._project_repository.get_by_id(project_id)
+        if project is None:
+            raise ProjectNotFoundError("Project not found")
+        dependency_run = self._dependency_repository.get_by_id(run.dependency_run_id)
+        if dependency_run is None or dependency_run.status != "completed":
+            raise DependencyRunNotReadyError(
+                "Dependency run must be completed before test quality optimization"
+            )
+        source_directory = self._resolve_source_directory(
+            project_id, project.storage_path
+        )
+        context = self._build_context(
+            project_id=project_id,
+            dependency_run_id=run.dependency_run_id,
+            source_directory=source_directory,
+            discovered_files=dependency_run.files,
+        )
+        return [item.model_dump(mode="json") for item in context.files]
+
     def _load_stage3_artifact(
         self,
         project_id: uuid.UUID,
@@ -248,6 +379,8 @@ class CodeUnderstandingService:
         payload = dict(run.result)
         payload.pop("test_generation", None)
         payload.pop("test_verification", None)
+        payload.pop("quality_evaluation", None)
+        payload.pop("quality_optimization", None)
         return payload, run
 
     def get_run(

@@ -6,8 +6,10 @@ from pydantic import BaseModel, ConfigDict
 
 from app.agents.code_understanding.agent import (
     CodeUnderstandingResult,
+    CodeUnderstandingWithOptimizationResult,
     CodeUnderstandingWithTestsResult,
     CodeUnderstandingWithVerificationResult,
+    CodeUnderstandingWithQualityResult,
 )
 from app.database.models.code_understanding import CodeUnderstandingStatus
 from app.schemas.test_case import TestCase, TestGenerationResult
@@ -22,7 +24,9 @@ class CodeUnderstandingResponse(BaseModel):
     run_id: uuid.UUID
     status: CodeUnderstandingStatus
     result: (
-        CodeUnderstandingWithVerificationResult
+        CodeUnderstandingWithOptimizationResult
+        | CodeUnderstandingWithQualityResult
+        | CodeUnderstandingWithVerificationResult
         | CodeUnderstandingWithTestsResult
         | CodeUnderstandingResult
         | None

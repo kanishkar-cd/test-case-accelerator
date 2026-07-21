@@ -1,8 +1,23 @@
 from functools import lru_cache
+import logging
 from pathlib import Path
 
 from pydantic import Field, PostgresDsn, RedisDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_CEREBRAS_MODELS = frozenset(
+    {
+        "gpt-oss-120b",
+        "zai-glm-4.7",
+        "qwen-3-235b-a22b-instruct-2507",
+    }
+)
+
+
+class LLMProviderConfigurationError(RuntimeError):
+    """Raised when an LLM provider is configured with an unsupported model."""
 
 
 class Settings(BaseSettings):
@@ -26,11 +41,20 @@ class Settings(BaseSettings):
     redis_url: RedisDsn = Field(default="redis://localhost:6379/0")
     groq_api_key: SecretStr | None = Field(default=None, repr=False)
     groq_model: str = Field(default="openai/gpt-oss-20b", min_length=1)
+    cerebras_api_key: SecretStr | None = Field(default=None, repr=False)
+    cerebras_model: str = Field(default="gpt-oss-120b", min_length=1)
+    primary_llm_provider: str = Field(default="groq", pattern="^groq$")
+    fallback_llm_provider: str = Field(default="cerebras", pattern="^cerebras$")
     code_understanding_max_file_characters: int = Field(default=2_500, gt=0)
     code_understanding_max_total_characters: int = Field(default=10_000, gt=0)
     test_verification_max_provider_attempts: int = Field(default=3, ge=1, le=5)
     test_verification_retry_base_delay: float = Field(default=0.25, ge=0)
     test_verification_max_retry_delay: float = Field(default=2.0, ge=0)
+    test_quality_threshold: float = Field(default=80.0, ge=0, le=100)
+    test_quality_max_iterations: int = Field(default=3, ge=1, le=10)
+    test_quality_minimum_improvement_delta: float = Field(
+        default=2.0, ge=0, le=100
+    )
     storage_root: Path = Field(default=Path("storage/projects"))
     max_upload_size_bytes: int = Field(default=104_857_600, gt=0)
     max_zip_entries: int = Field(default=10_000, gt=0)
@@ -57,3 +81,23 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+def validate_llm_provider_configuration(config: Settings = settings) -> None:
+    """Validate provider-specific models before accepting application traffic."""
+    logger.info(
+        "Configured LLM provider=%s model=%s",
+        config.primary_llm_provider,
+        config.groq_model,
+    )
+    if config.cerebras_model not in SUPPORTED_CEREBRAS_MODELS:
+        supported = ", ".join(sorted(SUPPORTED_CEREBRAS_MODELS))
+        raise LLMProviderConfigurationError(
+            "Invalid Cerebras model configuration "
+            f"'{config.cerebras_model}'. Supported public model IDs: {supported}"
+        )
+    logger.info(
+        "Configured LLM provider=%s model=%s",
+        config.fallback_llm_provider,
+        config.cerebras_model,
+    )

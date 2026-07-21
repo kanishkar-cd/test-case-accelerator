@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.prompts.code_understanding import SYSTEM_PROMPT, build_user_prompt
 from app.schemas.test_case import TestGenerationResult
 from app.schemas.test_verification import TestVerificationResult
+from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
 
 
 class SourceFileContext(BaseModel):
@@ -151,6 +152,18 @@ class CodeUnderstandingWithVerificationResult(CodeUnderstandingWithTestsResult):
     """Stage 3 and 4 artifacts enriched by optional Stage 5 verification."""
 
     test_verification: TestVerificationResult
+
+
+class CodeUnderstandingWithQualityResult(CodeUnderstandingWithVerificationResult):
+    """Integrated Stage 3-6 artifact."""
+
+    quality_evaluation: QualityEvaluation
+
+
+class CodeUnderstandingWithOptimizationResult(CodeUnderstandingWithQualityResult):
+    """Integrated artifact including the complete Stage 6 optimization history."""
+
+    quality_optimization: QualityLoopResult
 
 
 class StructuredOutputClient(Protocol):

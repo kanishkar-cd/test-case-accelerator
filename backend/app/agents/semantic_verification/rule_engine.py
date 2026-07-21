@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 
@@ -16,6 +17,41 @@ from app.schemas.test_verification import (
 
 class VerificationRuleEngine:
     """Validate explicit test traceability without guessing missing targets."""
+
+    _setup_navigation_prefixes = (
+        "access ",
+        "go to ",
+        "given ",
+        "launch ",
+        "log in ",
+        "login ",
+        "navigate ",
+        "open ",
+        "prepare ",
+        "set up ",
+        "setup ",
+        "start ",
+        "visit ",
+    )
+    _action_markers = (
+        "assert",
+        "call",
+        "check",
+        "choose",
+        "click",
+        "confirm",
+        "create",
+        "delete",
+        "download",
+        "enter",
+        "request",
+        "select",
+        "send",
+        "submit",
+        "update",
+        "upload",
+        "verify",
+    )
 
     def verify(
         self,
@@ -66,20 +102,33 @@ class VerificationRuleEngine:
                     "Test case duplicates another case",
                 )
             )
-        if len(case.steps) != len(case.expected_results):
+        uncovered_steps = self._uncovered_action_steps(
+            case.steps, case.expected_results
+        )
+        if uncovered_steps:
             findings.append(
                 self._finding(
                     "test_structure",
                     VerificationStatus.FAILED,
-                    "Each test step must have a corresponding expected result",
+                    (
+                        f"{uncovered_steps} action or verification step(s) "
+                        "lack an expected result"
+                    ),
                 )
             )
 
         trace = case.traceability or {}
-        file_name = self._text(trace, "file", "path")
-        symbol = self._text(trace, "symbol", "handler")
-        route = self._text(trace, "route", "endpoint")
-        method = self._text(trace, "method")
+        route_reference = self._first_dict(trace.get("api_routes"))
+        file_name = self._text(trace, "file", "path") or self._first_string(
+            trace.get("source_files")
+        )
+        symbol = self._text(trace, "symbol", "handler") or self._first_string(
+            trace.get("symbols")
+        )
+        route = self._text(trace, "route", "endpoint") or self._text(
+            route_reference, "route"
+        )
+        method = self._text(trace, "method") or self._text(route_reference, "method")
 
         if file_name:
             source = next(
@@ -183,6 +232,32 @@ class VerificationRuleEngine:
             findings=findings,
         )
 
+    @classmethod
+    def _uncovered_action_steps(
+        cls,
+        steps: list[str],
+        expected_results: list[str],
+    ) -> int:
+        actionable_count = sum(not cls._is_setup_or_navigation(step) for step in steps)
+        has_meaningful_outcome = any(result.strip() for result in expected_results)
+        # One outcome may describe the result of a contiguous sequence of actions;
+        # list lengths do not encode a positional step-to-result relationship.
+        return 0 if has_meaningful_outcome else actionable_count
+
+    @classmethod
+    def _is_setup_or_navigation(cls, step: str) -> bool:
+        normalized = re.sub(
+            r"^(?:step\s*)?\d+[.):\-]?\s*",
+            "",
+            " ".join(step.casefold().split()),
+        )
+        if not normalized.startswith(cls._setup_navigation_prefixes):
+            return False
+        return not any(
+            re.search(rf"\b{re.escape(marker)}\b", normalized)
+            for marker in cls._action_markers
+        )
+
     def _check_endpoint_contract(self, trace, endpoint, evidence, findings) -> None:
         for trace_key, endpoint_key, label in (
             ("request_model", "request_type", "request_model"),
@@ -214,6 +289,25 @@ class VerificationRuleEngine:
             if isinstance(item, str) and item.strip():
                 return item.strip()
         return None
+
+    @staticmethod
+    def _first_string(value: Any) -> str | None:
+        if isinstance(value, list):
+            return next(
+                (
+                    item.strip()
+                    for item in value
+                    if isinstance(item, str) and item.strip()
+                ),
+                None,
+            )
+        return None
+
+    @staticmethod
+    def _first_dict(value: Any) -> dict[str, Any]:
+        if isinstance(value, list):
+            return next((item for item in value if isinstance(item, dict)), {})
+        return {}
 
     @staticmethod
     def _finding(check, status, detail, evidence=None) -> VerificationFinding:

@@ -3,9 +3,29 @@ Generate test cases from the following code-understanding result.
 Cover these categories: {{ categories | join(", ") }}.
 
 Return one JSON object with exactly this shape:
-{"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "functional", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": null}]}
+{"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "functional", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": {"source_files": ["..."], "symbols": ["..."], "api_routes": [], "business_rules": [], "execution_flows": []}}]}
 
-Use only the requested category values and valid priority and severity values. Return JSON only.
+Populate traceability from the supplied code-understanding result only. Map each test to relevant source files, symbols, API routes, business rules, and execution flows.
+Valid category values are: functional, negative, boundary, edge_case, security, performance, validation, integration, regression.
+Valid priority values are: critical, high, medium, low.
+Valid severity values are: blocker, critical, major, minor, trivial.
+Every test case must contain id, title, description, category, priority, severity, preconditions, steps, expected_results, requirement_ids, business_rule_ids, and traceability. Return only the JSON object. Do not add markdown, code fences, comments, or explanatory text.
+
+{% if payload.detected_lifecycle_behaviors %}
+Application lifecycle behavior was detected in Stage 3:
+{{ payload.detected_lifecycle_behaviors | tojson }}
+
+Generate test cases that verify every detected lifecycle behavior, including its success behavior and applicable failure handling. Cover only the lifecycle behavior types listed above; do not invent startup, initialization, router-registration, dependency-initialization, database, or service-startup tests for patterns that were not detected.
+{% endif %}
+
+{% if payload.regeneration_plan %}
+This is a targeted quality-improvement pass.
+Regeneration plan: {{ payload.regeneration_plan | tojson }}
+Generate at most {{ payload.requested_regenerated_count }} additional or replacement test cases.
+
+Generate only new test cases requested by ADD actions and replacements requested by UPDATE actions. Do not generate output for REMOVE actions. Do not reproduce the existing suite. Verified cases are preserved and merged by the backend.
+The response contract is unchanged from standard generation: return the exact same test_cases JSON object and all of the same required fields and enum values described above.
+{% endif %}
 
 Code-understanding result:
-{{ payload | tojson }}
+{{ payload.stage3_context | tojson }}

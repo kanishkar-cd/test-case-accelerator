@@ -1,6 +1,7 @@
 """Persistence operations for Stage 3 code-understanding runs."""
 
 import uuid
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,6 +13,8 @@ from app.database.models.code_understanding import (
     CodeUnderstandingRun,
     CodeUnderstandingStatus,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CodeUnderstandingRepository:
@@ -101,6 +104,25 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run)
         return run
 
+    def save_quality_optimization(
+        self,
+        run: CodeUnderstandingRun,
+        optimization: dict[str, Any],
+    ) -> CodeUnderstandingRun:
+        """Atomically persist Stage 4-6 optimization without replacing Stage 3 data."""
+        result = dict(run.result or {})
+        result.update(
+            {
+                "test_generation": optimization["test_generation"],
+                "test_verification": optimization["test_verification"],
+                "quality_evaluation": optimization["quality_evaluation"],
+                "quality_optimization": optimization,
+            }
+        )
+        run.result = result
+        self._commit_and_refresh(run, method="save_quality_optimization")
+        return run
+
     def fail(
         self,
         run: CodeUnderstandingRun,
@@ -113,10 +135,18 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run)
         return run
 
-    def _commit_and_refresh(self, run: CodeUnderstandingRun) -> None:
+    def _commit_and_refresh(
+        self, run: CodeUnderstandingRun, *, method: str = "state_transition"
+    ) -> None:
         try:
             self._session.commit()
             self._session.refresh(run)
         except SQLAlchemyError:
             self._session.rollback()
+            logger.exception(
+                "Repository database failure method=%s entity=CodeUnderstandingRun "
+                "entity_id=%s",
+                method,
+                run.id,
+            )
             raise

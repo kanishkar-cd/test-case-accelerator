@@ -8,6 +8,9 @@ from app.agents.test_generation.test_generation_agent import (
     TestGenerationError as GenerationError,
 )
 from app.schemas.test_case import TestCaseBatch as CaseBatch
+from app.agents.semantic_verification.agent import (
+    TestVerificationAgent as VerificationAgent,
+)
 
 
 def _case(**overrides):
@@ -23,6 +26,22 @@ def _case(**overrides):
     }
     value.update(overrides)
     return value
+
+
+def _plan() -> dict:
+    return {
+        "current_score": 70,
+        "threshold": 80,
+        "missing_categories": ["security"],
+        "weak_test_cases": ["TC-2"],
+        "failed_test_cases": ["TC-3"],
+        "actions": [
+            {"action": "ADD", "category": "security", "test_case_id": None},
+            {"action": "UPDATE", "test_case_id": "TC-2", "category": None},
+            {"action": "UPDATE", "test_case_id": "TC-3", "category": None},
+        ],
+        "rationale": ["Address deterministic coverage gaps"],
+    }
 
 
 def test_prompt_builder_loads_packaged_template() -> None:
@@ -45,9 +64,17 @@ def test_generation_uses_json_object_and_preserves_classification() -> None:
 
     request = provider.generate_structured.call_args.kwargs
     assert request["response_model"] is CaseBatch
+    assert "Application lifecycle behavior was detected" not in request["user_prompt"]
     assert result["generated_test_cases"][0]["category"] == "integration"
     assert result["generated_test_cases"][0]["priority"] == "high"
     assert result["generated_test_cases"][0]["severity"] == "major"
+    assert result["generated_test_cases"][0]["traceability"] == {
+        "api_routes": [],
+        "business_rules": [],
+        "execution_flows": [],
+        "source_files": [],
+        "symbols": [],
+    }
 
 
 def test_parser_accepts_legacy_array_and_rejects_malformed_object() -> None:
@@ -77,3 +104,220 @@ def test_deduplication_normalizes_title_and_steps() -> None:
 
     assert result["total_generated"] == 2
     assert result["total_after_deduplication"] == 1
+
+
+def test_generation_maps_stage_three_traceability_consumed_by_stage_five() -> None:
+    stage3 = {
+        "api_endpoints": [
+            {
+                "method": "POST",
+                "route": "/projects",
+                "handler": "create_project",
+                "file": "app/api/projects.py",
+                "request_type": "ProjectCreate",
+                "response_type": "ProjectResponse",
+            }
+        ],
+        "business_rules": [
+            {
+                "description": "Project creation requires a valid name",
+                "files": ["app/api/projects.py"],
+                "symbols": ["create_project"],
+            }
+        ],
+        "execution_flows": [
+            {
+                "name": "Create project",
+                "entrypoint": "create_project",
+                "steps": ["Validate project name", "Persist project"],
+                "files": ["app/api/projects.py"],
+            }
+        ],
+        "test_targets": [
+            {
+                "symbol": "create_project",
+                "file": "app/api/projects.py",
+                "behavior": "Create and return a project",
+            }
+        ],
+    }
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {
+            "test_cases": [
+                _case(
+                    title="Create a project",
+                    description="POST /projects with a valid project name",
+                    steps=["Submit POST /projects"],
+                    expected_results=["ProjectResponse is returned"],
+                )
+            ]
+        }
+    )
+
+    generation = GenerationAgent(client=provider).generate(stage3)
+    generated_case = generation["generated_test_cases"][0]
+    trace = generated_case["traceability"]
+
+    assert trace["file"] == "app/api/projects.py"
+    assert trace["symbol"] == "create_project"
+    assert trace["route"] == "/projects"
+    assert trace["source_files"] == ["app/api/projects.py"]
+    assert trace["business_rules"][0]["description"].startswith("Project creation")
+    assert trace["execution_flows"][0]["name"] == "Create project"
+
+    verification = VerificationAgent().verify(
+        [generated_case],
+        stage3,
+        [
+            {
+                "path": "app/api/projects.py",
+                "functions": ["create_project"],
+                "classes": [],
+                "content": "@router.post('/projects')\ndef create_project():\n    pass",
+            }
+        ],
+    )
+
+    checks = {
+        finding["check"]: finding["status"]
+        for finding in verification["results"][0]["findings"]
+    }
+    assert checks["file_exists"] == "Verified"
+    assert checks["symbol_exists"] == "Verified"
+    assert checks["endpoint_exists"] == "Verified"
+
+
+def test_generation_requests_only_detected_application_lifecycle_tests() -> None:
+    stage3 = {
+        "entrypoints": [
+            {
+                "path": "app/main.py",
+                "symbol": "create_app",
+                "purpose": "FastAPI application factory",
+            }
+        ],
+        "execution_flows": [
+            {
+                "name": "Application startup",
+                "entrypoint": "lifespan",
+                "steps": [
+                    "Run the startup handler",
+                    "Register API routers with include_router",
+                    "Initialize dependencies",
+                    "Connect to database",
+                ],
+                "files": ["app/main.py"],
+            }
+        ],
+    }
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case()]}
+    )
+
+    GenerationAgent(client=provider).generate(stage3)
+
+    prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
+    assert "Application lifecycle behavior was detected" in prompt
+    assert '"type": "application_initialization"' in prompt
+    assert '"type": "startup_event"' in prompt
+    assert '"type": "router_registration"' in prompt
+    assert '"type": "dependency_initialization"' in prompt
+    assert '"type": "database_service_startup"' in prompt
+    assert "do not invent" in prompt
+
+
+def test_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case(id="TC-2", title="Improved partial case")]}
+    )
+    payload = {
+        "regeneration_plan": _plan(),
+        "test_cases_to_improve": [
+            _case(id="TC-2", title="Partial case"),
+            _case(id="TC-3", title="Failed case"),
+        ],
+    }
+
+    GenerationAgent(client=provider).generate(payload)
+
+    prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
+    assert "targeted quality-improvement pass" in prompt
+    assert "TC-2" in prompt and "TC-3" in prompt
+    assert "Do not reproduce the existing suite" in prompt
+    request = provider.generate_structured.call_args.kwargs
+    assert request["response_model"] is CaseBatch
+    assert "only one valid JSON object" in request["system_prompt"]
+    assert "exact same test_cases JSON object" in prompt
+    assert "Valid category values are: functional, negative, boundary" in prompt
+    assert "Do not add markdown" in prompt
+
+
+def test_standard_and_regeneration_use_identical_structured_contract() -> None:
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case()]}
+    )
+    agent = GenerationAgent(client=provider)
+
+    agent.generate({})
+    standard = provider.generate_structured.call_args.kwargs
+    agent.generate(
+        {
+            "regeneration_plan": {
+                **_plan(),
+                "actions": [
+                    {"action": "UPDATE", "test_case_id": "TC-1", "category": None}
+                ],
+            },
+        }
+    )
+    regeneration = provider.generate_structured.call_args.kwargs
+
+    assert regeneration["response_model"] is standard["response_model"] is CaseBatch
+    assert regeneration["system_prompt"] == standard["system_prompt"]
+
+
+def test_optimization_regeneration_uses_minimal_context_and_valid_batch(
+    caplog,
+) -> None:
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case(id="TC-2", category="security")]}
+    )
+    payload = {
+        "project_summary": "Relevant project context",
+        "api_endpoints": [{"method": "POST", "route": "/projects"}],
+        "test_generation": {"generated_test_cases": ["FULL_SUITE_SENTINEL"]},
+        "test_verification": {"results": ["VERIFICATION_SENTINEL"]},
+        "quality_optimization": {"history": ["HISTORY_SENTINEL"]},
+        "regeneration_plan": {
+            **_plan(),
+            "failed_test_cases": [],
+            "actions": [
+                {"action": "ADD", "category": "security", "test_case_id": None},
+                {"action": "UPDATE", "test_case_id": "TC-2", "category": None},
+            ],
+        },
+        "test_cases_to_improve": [_case(id="TC-2")],
+    }
+
+    result = GenerationAgent(client=provider).generate(payload)
+
+    request = provider.generate_structured.call_args.kwargs
+    prompt = request["user_prompt"]
+    assert request["response_model"] is CaseBatch
+    assert result["generated_test_cases"][0]["id"] == "TC-2"
+    assert "Relevant project context" in prompt
+    assert "TC-2" in prompt and "security" in prompt
+    assert "FULL_SUITE_SENTINEL" not in prompt
+    assert "VERIFICATION_SENTINEL" not in prompt
+    assert "HISTORY_SENTINEL" not in prompt
+    assert "Submit request" not in prompt
+    assert len(prompt) < 3_000
+    assert "prompt_length=" in caplog.text
+    assert "existing_test_cases=0" in caplog.text
+    assert "requested_regenerated_cases=2" in caplog.text
+    assert "generated_cases=1" in caplog.text

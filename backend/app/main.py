@@ -2,10 +2,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
-from app.core.config import settings
+from app.core.config import settings, validate_llm_provider_configuration
 from app.core.logging import configure_logging
 
 configure_logging()
+validate_llm_provider_configuration()
 
 app = FastAPI(
     title=settings.app_name,

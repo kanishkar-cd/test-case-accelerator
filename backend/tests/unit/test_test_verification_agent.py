@@ -1,6 +1,7 @@
 from unittest.mock import Mock
 
 import httpx
+import pytest
 from openai import RateLimitError
 
 from app.agents.semantic_verification.agent import (
@@ -72,7 +73,7 @@ def test_rule_verification_confirms_endpoint_file_symbol_and_models() -> None:
     assert any(item["line"] == 2 for item in verification["evidence"])
 
 
-def test_rule_verification_fails_missing_route_and_mismatched_steps() -> None:
+def test_rule_verification_allows_one_outcome_for_multiple_actions() -> None:
     case = _case(
         steps=["one", "two"],
         expected_results=["one"],
@@ -83,7 +84,81 @@ def test_rule_verification_fails_missing_route_and_mismatched_steps() -> None:
 
     assert result["results"][0]["status"] == "Failed"
     checks = {item["check"] for item in result["results"][0]["findings"]}
-    assert {"test_structure", "endpoint_exists"} <= checks
+    assert "test_structure" not in checks
+    assert "endpoint_exists" in checks
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected_results"),
+    [
+        (
+            [
+                "Open the application",
+                "Navigate to the Projects page",
+                "Click Create Project",
+            ],
+            ["The project form is displayed"],
+        ),
+        (
+            [
+                "1. Log in as an administrator",
+                "2. Submit a valid project",
+                "3. Verify the project appears in the list",
+            ],
+            ["The project is accepted", "The project appears in the list"],
+        ),
+        (
+            ["Given an authenticated user", "Send POST /projects"],
+            ["ProjectResponse is returned"],
+        ),
+    ],
+)
+def test_structure_allows_setup_navigation_without_expected_results(
+    steps, expected_results
+) -> None:
+    case = _case(steps=steps, expected_results=expected_results)
+
+    result = VerificationAgent().verify([case], _stage3(), _sources())
+
+    checks = {item["check"] for item in result["results"][0]["findings"]}
+    assert "test_structure" not in checks
+
+
+def test_structure_allows_shared_outcome_for_action_sequence() -> None:
+    case = _case(
+        steps=[
+            "Open the application",
+            "Submit a valid project",
+            "Verify the project appears in the list",
+        ],
+        expected_results=["The project is accepted"],
+    )
+
+    result = VerificationAgent().verify([case], _stage3(), _sources())
+
+    checks = {item["check"] for item in result["results"][0]["findings"]}
+    assert "test_structure" not in checks
+
+
+def test_structure_rejects_actions_without_a_meaningful_outcome() -> None:
+    case = _case(
+        steps=[
+            "Open the application",
+            "Submit a valid project",
+            "Verify the project appears in the list",
+        ],
+        expected_results=["   "],
+    )
+
+    result = VerificationAgent().verify([case], _stage3(), _sources())
+
+    finding = next(
+        item
+        for item in result["results"][0]["findings"]
+        if item["check"] == "test_structure"
+    )
+    assert finding["status"] == "Failed"
+    assert finding["detail"].startswith("2 action or verification step")
 
 
 def test_hybrid_verification_requests_behavioral_contract_checks() -> None:

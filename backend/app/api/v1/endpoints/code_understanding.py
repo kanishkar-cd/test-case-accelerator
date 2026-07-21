@@ -21,6 +21,12 @@ from app.schemas.code_understanding import (
     TestVerificationRequest,
     TestVerificationResponse,
 )
+from app.schemas.test_quality import (
+    QualityEvaluation,
+    QualityEvaluationRequest,
+    QualityLoopResult,
+    QualityOptimizationRequest,
+)
 from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingRunNotFoundError,
     CodeUnderstandingRunNotReadyError,
@@ -99,6 +105,46 @@ def verify_test_cases(
         )
     )
     return TestVerificationResponse.model_validate(result)
+
+
+@router.post(
+    "/projects/{project_id}/evaluate-test-quality",
+    response_model=QualityEvaluation,
+    summary="Evaluate Stage 5 test-suite quality",
+)
+def evaluate_test_quality(
+    project_id: uuid.UUID,
+    request: QualityEvaluationRequest,
+    service: CodeUnderstandingServiceDependency,
+) -> QualityEvaluation:
+    return _execute(
+        lambda: service.evaluate_test_quality(
+            project_id,
+            request.code_understanding_run_id,
+            request.test_cases,
+            request.verification.model_dump(mode="json"),
+        )
+    )
+
+
+@router.post(
+    "/projects/{project_id}/optimize-test-quality",
+    response_model=QualityLoopResult,
+    summary="Optimize a Stage 5 test suite through the Stage 4-6 feedback loop",
+)
+def optimize_test_quality(
+    project_id: uuid.UUID,
+    request: QualityOptimizationRequest,
+    service: CodeUnderstandingServiceDependency,
+) -> QualityLoopResult:
+    return _execute(
+        lambda: service.optimize_test_quality(
+            project_id,
+            request.code_understanding_run_id,
+            request.test_cases,
+            request.verification.model_dump(mode="json"),
+        )
+    )
 
 
 def _run_response(run) -> CodeUnderstandingResponse:
