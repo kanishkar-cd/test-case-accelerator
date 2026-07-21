@@ -1,0 +1,93 @@
+export type ProjectStatus = 'UPLOADED' | 'PROCESSING' | 'READY' | 'FAILED'
+export type SourceType = 'ZIP' | 'GITHUB'
+
+export interface Project {
+  id: string
+  name: string
+  description: string | null
+  source_type: SourceType
+  github_url: string | null
+  storage_path: string
+  status: ProjectStatus
+  created_at: string
+  updated_at: string
+}
+
+export interface ProjectList { items: Project[]; total: number }
+export interface DependencyResponse { run_id: string; status: string }
+export interface FileMetadata {
+  path: string; language: string; is_entry_point: boolean
+  imports: string[]; classes: string[]; functions: string[]
+}
+export interface DependencyRun extends DependencyResponse {
+  project_id: string; project_path: string; files: FileMetadata[]
+}
+
+export interface ApiEndpoint {
+  method: string; route: string; handler: string; file: string
+  request_type?: string | null; response_type?: string | null
+  authentication?: string | null; side_effects?: string[]
+}
+export interface Stage3Result {
+  project_summary: string; architecture: string
+  components: Array<Record<string, unknown>>
+  entrypoints: Array<Record<string, unknown>>
+  api_endpoints: ApiEndpoint[]
+  data_models: Array<Record<string, unknown>>
+  business_rules: Array<Record<string, unknown>>
+  execution_flows: Array<Record<string, unknown>>
+  external_dependencies: string[]
+  test_targets: Array<Record<string, unknown>>
+  ambiguities: Array<Record<string, unknown>>
+  analyzed_files: Array<Record<string, unknown>>
+  test_generation?: TestGeneration
+  test_verification?: VerificationResult
+  quality_evaluation?: QualityEvaluation
+  quality_optimization?: QualityLoop
+}
+export interface UnderstandingResponse { run_id: string; status: string; result: Stage3Result | null }
+
+export interface TestCase {
+  id: string; title: string; description: string; category: string
+  priority: string; severity: string; preconditions: string[]; steps: string[]
+  expected_results: string[]; requirement_ids: string[]; business_rule_ids: string[]
+  traceability?: Record<string, unknown> | null
+}
+export interface TestGeneration {
+  generated_test_cases: TestCase[]
+  coverage_summary: Record<string, number>
+  total_generated: number; total_after_deduplication: number
+}
+export interface Evidence { file: string; symbol?: string | null; line?: number | null; detail: string }
+export interface Finding { check: string; status: 'Verified' | 'Partial' | 'Failed'; detail: string; evidence: Evidence[] }
+export interface VerificationItem {
+  test_case_id: string; status: 'Verified' | 'Partial' | 'Failed'
+  confidence: number; evidence: Evidence[]; findings: Finding[]
+}
+export interface VerificationResult {
+  results: VerificationItem[]
+  summary: { verified: number; partial: number; failed: number }
+  total_verified: number
+}
+export interface DimensionScores { [key: string]: number }
+export interface RegenerationAction { action: 'ADD' | 'UPDATE' | 'REMOVE'; test_case_id?: string | null; category?: string | null }
+export interface RegenerationPlan {
+  current_score: number; threshold: number; missing_categories: string[]
+  weak_test_cases: string[]; failed_test_cases: string[]
+  actions: RegenerationAction[]; rationale: string[]
+}
+export interface QualityEvaluation {
+  overall_score: number; dimension_scores: DimensionScores
+  recommendations: string[]; threshold_met: boolean; iteration: number
+  regeneration_plan?: RegenerationPlan | null
+  feedback: Record<string, unknown>
+}
+export interface QualityLoop {
+  test_generation: TestGeneration; test_verification: VerificationResult
+  quality_evaluation: QualityEvaluation; iterations: number
+  optimized_test_cases: TestCase[]; evaluation_history: QualityEvaluation[]
+  iteration_summaries: Array<{ iteration: number; overall_score: number; verified: number; partial: number; failed: number; preserved: number; regenerated: number; threshold_met: boolean }>
+  improvement_metrics: { initial_score: number; final_score: number; score_delta: number; initial_verified: number; final_verified: number; verified_delta: number }
+  stopping_reason: string; initial_score: number; final_score: number
+  regeneration_plans: RegenerationPlan[]; optimized_test_suite: TestCase[]
+}
