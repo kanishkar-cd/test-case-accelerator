@@ -2,10 +2,16 @@
 
 import uuid
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
-from app.agents.code_understanding.agent import CodeUnderstandingResult
+from app.agents.code_understanding.agent import (
+    CodeUnderstandingResult,
+    CodeUnderstandingWithTestsResult,
+    CodeUnderstandingWithVerificationResult,
+)
 from app.database.models.code_understanding import CodeUnderstandingStatus
+from app.schemas.test_case import TestCase, TestGenerationResult
+from app.schemas.test_verification import TestVerificationResult
 
 
 class CodeUnderstandingRequest(BaseModel):
@@ -15,6 +21,34 @@ class CodeUnderstandingRequest(BaseModel):
 class CodeUnderstandingResponse(BaseModel):
     run_id: uuid.UUID
     status: CodeUnderstandingStatus
-    result: CodeUnderstandingResult | None = None
+    result: (
+        CodeUnderstandingWithVerificationResult
+        | CodeUnderstandingWithTestsResult
+        | CodeUnderstandingResult
+        | None
+    ) = None
 
     model_config = {"from_attributes": True}
+
+
+class TestGenerationRequest(BaseModel):
+    """Run Stage 4 from a completed Stage 3 artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+    code_understanding_run_id: uuid.UUID
+
+
+class TestGenerationResponse(TestGenerationResult):
+    """Standalone Stage 4 output."""
+
+
+class TestVerificationRequest(BaseModel):
+    """Run Stage 5 for Stage 4-compatible test cases."""
+
+    model_config = ConfigDict(extra="forbid")
+    code_understanding_run_id: uuid.UUID
+    test_cases: list[TestCase]
+
+
+class TestVerificationResponse(TestVerificationResult):
+    """Standalone Stage 5 output."""

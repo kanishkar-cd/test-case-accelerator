@@ -1,5 +1,5 @@
 import logging
-from typing import List, Dict, Tuple
+from typing import List, Tuple
 
 from ...schemas.test_case import TestCase
 
@@ -23,13 +23,15 @@ class Deduplicator:
         unique_cases: List[TestCase] = []
         for case in test_cases:
             dup_id = case.id in seen_ids
-            dup_title = case.title in seen_titles
-            dup_steps = tuple(case.steps) in seen_steps
+            normalized_title = " ".join(case.title.casefold().split())
+            normalized_steps = tuple(" ".join(step.casefold().split()) for step in case.steps)
+            dup_title = normalized_title in seen_titles
+            dup_steps = normalized_steps in seen_steps
             if dup_id or dup_title or dup_steps:
                 logger.debug("Deduplicator removed duplicate test case %s", case.id)
                 continue
             seen_ids.add(case.id)
-            seen_titles.add(case.title)
-            seen_steps.add(tuple(case.steps))
+            seen_titles.add(normalized_title)
+            seen_steps.add(normalized_steps)
             unique_cases.append(case)
         return unique_cases

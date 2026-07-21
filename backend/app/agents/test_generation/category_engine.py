@@ -1,9 +1,7 @@
 import logging
 from typing import List, Dict
-from enum import Enum
-
-from ..schemas.enums import Category
-from ..schemas.test_case import TestCase
+from ...schemas.enums import Category
+from ...schemas.test_case import TestCase
 
 logger = logging.getLogger(__name__)
 

@@ -1,6 +1,8 @@
 """Stage 3 code-understanding API."""
 
 import uuid
+from collections.abc import Callable
+from typing import TypeVar
 
 from fastapi import APIRouter, HTTPException, status
 from openai import OpenAIError
@@ -8,12 +10,20 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.code_understanding.client import StructuredOutputClientError
+from app.agents.test_generation.test_generation_agent import TestGenerationError
+from app.agents.semantic_verification.agent import TestVerificationError
 from app.dependencies.code_understanding import CodeUnderstandingServiceDependency
 from app.schemas.code_understanding import (
     CodeUnderstandingRequest,
     CodeUnderstandingResponse,
+    TestGenerationRequest,
+    TestGenerationResponse,
+    TestVerificationRequest,
+    TestVerificationResponse,
 )
 from app.services.code_understanding.code_understanding_service import (
+    CodeUnderstandingRunNotFoundError,
+    CodeUnderstandingRunNotReadyError,
     DependencyRunNotFoundError,
     DependencyRunNotReadyError,
     InvalidSourcePathError,
@@ -21,6 +31,7 @@ from app.services.code_understanding.code_understanding_service import (
 )
 
 router = APIRouter(tags=["code-understanding"])
+ResultT = TypeVar("ResultT")
 
 
 @router.post(
@@ -33,11 +44,85 @@ def understand_project(
     request: CodeUnderstandingRequest,
     service: CodeUnderstandingServiceDependency,
 ) -> CodeUnderstandingResponse:
+    run = _execute(lambda: service.understand(project_id, request.dependency_run_id))
+    return _run_response(run)
+
+
+@router.post(
+    "/projects/{project_id}/pipeline",
+    response_model=CodeUnderstandingResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Run the backward-compatible Stage 3-5 pipeline",
+)
+def run_pipeline(
+    project_id: uuid.UUID,
+    request: CodeUnderstandingRequest,
+    service: CodeUnderstandingServiceDependency,
+) -> CodeUnderstandingResponse:
+    run = _execute(lambda: service.run(project_id, request.dependency_run_id))
+    return _run_response(run)
+
+
+@router.post(
+    "/projects/{project_id}/generate-test-cases",
+    response_model=TestGenerationResponse,
+    summary="Generate test cases from a completed Stage 3 run",
+)
+def generate_test_cases(
+    project_id: uuid.UUID,
+    request: TestGenerationRequest,
+    service: CodeUnderstandingServiceDependency,
+) -> TestGenerationResponse:
+    result = _execute(
+        lambda: service.generate_test_cases(
+            project_id, request.code_understanding_run_id
+        )
+    )
+    return TestGenerationResponse.model_validate(result)
+
+
+@router.post(
+    "/projects/{project_id}/verify-test-cases",
+    response_model=TestVerificationResponse,
+    summary="Verify test cases against a completed Stage 3 run",
+)
+def verify_test_cases(
+    project_id: uuid.UUID,
+    request: TestVerificationRequest,
+    service: CodeUnderstandingServiceDependency,
+) -> TestVerificationResponse:
+    result = _execute(
+        lambda: service.verify_test_cases(
+            project_id,
+            request.code_understanding_run_id,
+            request.test_cases,
+        )
+    )
+    return TestVerificationResponse.model_validate(result)
+
+
+def _run_response(run) -> CodeUnderstandingResponse:
+    return CodeUnderstandingResponse(
+        run_id=run.id,
+        status=run.status,
+        result=run.result,
+    )
+
+
+def _execute(operation: Callable[[], ResultT]) -> ResultT:
     try:
-        run = service.run(project_id, request.dependency_run_id)
-    except (ProjectNotFoundError, DependencyRunNotFoundError) as error:
+        return operation()
+    except (
+        ProjectNotFoundError,
+        DependencyRunNotFoundError,
+        CodeUnderstandingRunNotFoundError,
+    ) as error:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
-    except (DependencyRunNotReadyError, InvalidSourcePathError) as error:
+    except (
+        DependencyRunNotReadyError,
+        InvalidSourcePathError,
+        CodeUnderstandingRunNotReadyError,
+    ) as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
     except SQLAlchemyError as error:
         raise HTTPException(
@@ -49,14 +134,18 @@ def understand_project(
             status.HTTP_502_BAD_GATEWAY,
             "Code-understanding provider failed",
         ) from error
+    except TestGenerationError as error:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "Test-generation provider failed",
+        ) from error
+    except TestVerificationError as error:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "Test-verification provider failed",
+        ) from error
     except OSError as error:
         raise HTTPException(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             "Code understanding failed",
         ) from error
-
-    return CodeUnderstandingResponse(
-        run_id=run.id,
-        status=run.status,
-        result=run.result,
-    )

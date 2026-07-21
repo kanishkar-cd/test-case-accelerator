@@ -39,21 +39,24 @@ class GroqStructuredOutputClient:
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
-                    "content": (
-                        f"{user_prompt}\n\nRequired JSON schema:\n{schema}"
-                    ),
+                    "content": (f"{user_prompt}\n\nRequired JSON schema:\n{schema}"),
                 },
             ],
             response_format={"type": "json_object"},
         )
-        content = response.choices[0].message.content
+        try:
+            content = response.choices[0].message.content
+        except (AttributeError, IndexError, TypeError) as error:
+            raise MalformedStructuredResponseError(
+                "The LLM returned no structured result"
+            ) from error
         if content is None:
             raise MalformedStructuredResponseError(
-                "The LLM returned no structured code-understanding result"
+                "The LLM returned no structured result"
             )
         try:
             return response_model.model_validate_json(content)
         except ValidationError as error:
             raise MalformedStructuredResponseError(
-                "The LLM returned a malformed code-understanding result"
+                "The LLM returned a malformed structured result"
             ) from error

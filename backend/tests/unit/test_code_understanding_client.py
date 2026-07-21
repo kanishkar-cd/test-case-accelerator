@@ -53,6 +53,34 @@ def test_structured_output_client_rejects_malformed_response() -> None:
         )
 
 
+def test_structured_output_client_rejects_invalid_json() -> None:
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content="not-json"))]
+    )
+    client = GroqStructuredOutputClient(sdk_client, "configured-model")
+
+    with pytest.raises(MalformedStructuredResponseError):
+        client.generate_structured(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=CodeUnderstandingResult,
+        )
+
+
+def test_structured_output_client_rejects_missing_choice() -> None:
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(choices=[])
+    client = GroqStructuredOutputClient(sdk_client, "configured-model")
+
+    with pytest.raises(MalformedStructuredResponseError):
+        client.generate_structured(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=CodeUnderstandingResult,
+        )
+
+
 def test_agent_provider_configures_groq_endpoint(monkeypatch) -> None:
     monkeypatch.setattr(settings, "groq_api_key", SecretStr("test-key"))
     monkeypatch.setattr(settings, "groq_model", "configured-groq-model")

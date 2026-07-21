@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .enums import Category, Priority, Severity
 
@@ -28,14 +28,37 @@ class TestCase(BaseModel):
     business_rule_ids: List[str] = Field(default_factory=list, description="Related business rule identifiers")
     traceability: Optional[dict] = Field(default=None, description="Optional traceability metadata")
 
-    @validator("steps", "expected_results")
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("steps", "expected_results")
+    @classmethod
     def non_empty_lists(cls, v: List[str]):
         if not v:
             raise ValueError("List must contain at least one element")
         return v
 
-    @validator("title")
+    @field_validator("title")
+    @classmethod
     def title_not_empty(cls, v: str):
         if not v.strip():
             raise ValueError("Title cannot be empty")
         return v
+
+
+class TestCaseBatch(BaseModel):
+    """Root object requested from JSON-object-only LLM providers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    test_cases: List[TestCase]
+
+
+class TestGenerationResult(BaseModel):
+    """Persisted Stage 4 artifact appended to a Stage 3 result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generated_test_cases: List[TestCase]
+    coverage_summary: dict[str, float]
+    total_generated: int = Field(ge=0)
+    total_after_deduplication: int = Field(ge=0)

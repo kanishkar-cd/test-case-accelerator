@@ -10,6 +10,9 @@ from app.agents.code_understanding.agent import (
     CodeUnderstandingContext,
     SourceFileContext,
 )
+from app.agents.test_generation.test_generation_agent import TestGenerationAgent
+from app.agents.semantic_verification.agent import TestVerificationAgent
+from app.schemas.test_case import TestCase
 from app.database.models.code_understanding import CodeUnderstandingRun
 from app.database.repositories.code_understanding_repository import (
     CodeUnderstandingRepository,
@@ -40,6 +43,14 @@ class InvalidSourcePathError(CodeUnderstandingError):
     """Raised when persisted source metadata escapes managed storage."""
 
 
+class CodeUnderstandingRunNotFoundError(CodeUnderstandingError):
+    """Raised when a later stage references an unknown Stage 3 run."""
+
+
+class CodeUnderstandingRunNotReadyError(CodeUnderstandingError):
+    """Raised when a Stage 3 run cannot be consumed by a later stage."""
+
+
 class CodeUnderstandingService:
     """Coordinate Stage 2 input loading, agent execution, and persistence."""
 
@@ -54,6 +65,8 @@ class CodeUnderstandingService:
         prompt_version: str = PROMPT_VERSION,
         max_file_characters: int = 2_500,
         max_total_characters: int = 10_000,
+        test_generation_agent: TestGenerationAgent | None = None,
+        test_verification_agent: TestVerificationAgent | None = None,
     ) -> None:
         if max_file_characters <= 0 or max_total_characters <= 0:
             raise ValueError("Code-understanding context limits must be positive")
@@ -63,6 +76,8 @@ class CodeUnderstandingService:
         self._code_understanding_repository = code_understanding_repository
         self._storage_service = storage_service
         self._agent = agent
+        self._test_generation_agent = test_generation_agent
+        self._test_verification_agent = test_verification_agent
         self._model_name = model_name
         self._prompt_version = prompt_version
         self._max_file_characters = max_file_characters
@@ -72,6 +87,28 @@ class CodeUnderstandingService:
         self,
         project_id: uuid.UUID,
         dependency_run_id: uuid.UUID,
+    ) -> CodeUnderstandingRun:
+        """Run the backward-compatible Stage 3 -> 4 -> 5 pipeline."""
+        return self._execute_understanding(
+            project_id, dependency_run_id, include_pipeline=True
+        )
+
+    def understand(
+        self,
+        project_id: uuid.UUID,
+        dependency_run_id: uuid.UUID,
+    ) -> CodeUnderstandingRun:
+        """Run and persist Stage 3 only."""
+        return self._execute_understanding(
+            project_id, dependency_run_id, include_pipeline=False
+        )
+
+    def _execute_understanding(
+        self,
+        project_id: uuid.UUID,
+        dependency_run_id: uuid.UUID,
+        *,
+        include_pipeline: bool,
     ) -> CodeUnderstandingRun:
         project = self._project_repository.get_by_id(project_id)
         if project is None:
@@ -110,13 +147,25 @@ class CodeUnderstandingService:
             )
             result = self._agent.analyze(context)
             # ---- Stage 4 integration ----
-            from app.agents.test_generation.test_generation_agent import TestGenerationAgent
-            test_gen_agent = TestGenerationAgent()
+            test_gen_agent = self._test_generation_agent if include_pipeline else None
             # Convert Stage 3 result to plain dict for the agent
             stage3_payload = result.model_dump(mode="json")
-            stage4_output = test_gen_agent.generate(stage3_payload)
+            stage4_output = (
+                test_gen_agent.generate(stage3_payload)
+                if test_gen_agent is not None
+                else None
+            )
             # Append Stage 4 output to the payload
-            stage3_payload["test_generation"] = stage4_output
+            if stage4_output is not None:
+                stage3_payload["test_generation"] = stage4_output
+                if self._test_verification_agent is not None:
+                    stage3_payload["test_verification"] = (
+                        self._test_verification_agent.verify(
+                            stage4_output["generated_test_cases"],
+                            result.model_dump(mode="json"),
+                            [item.model_dump(mode="json") for item in context.files],
+                        )
+                    )
             return self._code_understanding_repository.complete(
                 run,
                 stage3_payload,
@@ -129,6 +178,77 @@ class CodeUnderstandingService:
                 self._safe_error_message(error),
             )
             raise
+
+    def generate_test_cases(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+    ) -> dict:
+        """Run Stage 4 from a completed, project-owned Stage 3 run."""
+        stage3_payload, _ = self._load_stage3_artifact(
+            project_id, code_understanding_run_id
+        )
+        if self._test_generation_agent is None:
+            raise CodeUnderstandingRunNotReadyError("Test generation is not configured")
+        return self._test_generation_agent.generate(stage3_payload)
+
+    def verify_test_cases(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+        test_cases: list[TestCase],
+    ) -> dict:
+        """Run Stage 5 independently from Stage 3 and supplied Stage 4 cases."""
+        stage3_payload, run = self._load_stage3_artifact(
+            project_id, code_understanding_run_id
+        )
+        if self._test_verification_agent is None:
+            raise CodeUnderstandingRunNotReadyError(
+                "Test verification is not configured"
+            )
+        project = self._project_repository.get_by_id(project_id)
+        if project is None:
+            raise ProjectNotFoundError("Project not found")
+        dependency_run = self._dependency_repository.get_by_id(run.dependency_run_id)
+        if dependency_run is None or dependency_run.status != "completed":
+            raise DependencyRunNotReadyError(
+                "Dependency run must be completed before test verification"
+            )
+        source_directory = self._resolve_source_directory(
+            project_id, project.storage_path
+        )
+        context = self._build_context(
+            project_id=project_id,
+            dependency_run_id=run.dependency_run_id,
+            source_directory=source_directory,
+            discovered_files=dependency_run.files,
+        )
+        return self._test_verification_agent.verify(
+            test_cases,
+            stage3_payload,
+            [item.model_dump(mode="json") for item in context.files],
+        )
+
+    def _load_stage3_artifact(
+        self,
+        project_id: uuid.UUID,
+        run_id: uuid.UUID,
+    ) -> tuple[dict, CodeUnderstandingRun]:
+        run = self._code_understanding_repository.get_by_id(run_id)
+        if run is None:
+            raise CodeUnderstandingRunNotFoundError("Code-understanding run not found")
+        if run.project_id != project_id:
+            raise CodeUnderstandingRunNotReadyError(
+                "Code-understanding run does not belong to the requested project"
+            )
+        if run.status != "completed" or run.result is None:
+            raise CodeUnderstandingRunNotReadyError(
+                "Code-understanding run must be completed"
+            )
+        payload = dict(run.result)
+        payload.pop("test_generation", None)
+        payload.pop("test_verification", None)
+        return payload, run
 
     def get_run(
         self,

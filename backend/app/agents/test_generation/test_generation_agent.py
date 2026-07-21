@@ -1,162 +1,93 @@
-import os
+"""Stage 4 test-generation orchestration."""
+
 import json
 import logging
-from typing import List, Dict, Any
+from typing import Any, Protocol
 
-from groq import Groq  # Official Groq SDK
+from pydantic import BaseModel, ValidationError
 
-from ..schemas.test_case import TestCase
-from ..schemas.enums import Category
-from .prompt_builder import PromptBuilder
+from ...schemas.enums import Category
+from ...schemas.test_case import TestCase, TestCaseBatch
 from .category_engine import CategoryEngine
-from .priority_engine import PriorityEngine
-from .deduplicator import Deduplicator
 from .coverage_analyzer import CoverageAnalyzer
+from .deduplicator import Deduplicator
+from .priority_engine import PriorityEngine
+from .prompt_builder import PromptBuilder
 
 logger = logging.getLogger(__name__)
 
+
 class TestGenerationError(RuntimeError):
-    """Custom exception for errors occurring during test generation."""
+    """Raised when Stage 4 cannot produce a valid result."""
+
+
+class StructuredTestGenerationClient(Protocol):
+    def generate_structured(self, *, system_prompt: str, user_prompt: str,
+                            response_model: type[BaseModel]) -> BaseModel: ...
+
 
 class TestGenerationAgent:
-    """Orchestrates the Stage 4 test‑generation pipeline.
+    """Generate and post-process test cases from a Stage 3 artifact."""
 
-    The agent builds a prompt from the Stage 3 payload, invokes the Groq LLM,
-    parses the generated JSON into ``TestCase`` objects, and runs the subsequent
-    processing engines (category classification, priority assignment, deduplication,
-    and coverage analysis).
-    """
+    def __init__(self, model_name: str = "mixtral-8x7b-32768", *,
+                 client: StructuredTestGenerationClient | None = None,
+                 prompt_builder: PromptBuilder | None = None,
+                 category_engine: CategoryEngine | None = None,
+                 priority_engine: PriorityEngine | None = None,
+                 deduplicator: Deduplicator | None = None,
+                 coverage_analyzer: CoverageAnalyzer | None = None) -> None:
+        self.model_name = model_name  # Retained for source compatibility.
+        self._client = client
+        self._prompt_builder = prompt_builder or PromptBuilder()
+        self._category_engine = category_engine or CategoryEngine()
+        self._priority_engine = priority_engine or PriorityEngine()
+        self._deduplicator = deduplicator or Deduplicator()
+        self._coverage_analyzer = coverage_analyzer or CoverageAnalyzer()
 
-    def __init__(self, model_name: str = "mixtral-8x7b-32768") -> None:
-        self.model_name = model_name
-        api_key = os.getenv("GROQ_API_KEY")
-        if not api_key:
-            raise TestGenerationError("GROQ_API_KEY environment variable is not set")
-        self.client = Groq(api_key=api_key)
-        # Engines are lightweight; instantiate once for reuse.
-        self._prompt_builder = PromptBuilder()
-        self._category_engine = CategoryEngine()
-        self._priority_engine = PriorityEngine()
-        self._deduplicator = Deduplicator()
-        self._coverage_analyzer = CoverageAnalyzer()
-
-    # ---------------------------------------------------------------------
-    # Private helpers
-    # ---------------------------------------------------------------------
     def _call_llm(self, prompt: str) -> str:
-        """Send the prompt to Groq and return the raw response string.
-
-        The call is isolated so it can be mocked in tests.  Errors from the
-        SDK are wrapped in :class:`TestGenerationError` with a clear message.
-        """
+        if self._client is None:
+            raise TestGenerationError("A test-generation client is required")
         try:
-            logger.debug("Calling Groq model %s", self.model_name)
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=4096,
-                response_format={"type": "json_object"},
+            response = self._client.generate_structured(
+                system_prompt="Generate test cases as valid JSON.",
+                user_prompt=prompt,
+                response_model=TestCaseBatch,
             )
-            raw = response.choices[0].message.content  # type: ignore[attr-defined]
-            if raw is None:
-                raise TestGenerationError("Groq returned an empty response")
-            return raw.strip()
-        except Exception as exc:  # pragma: no cover – SDK failure path
-            logger.exception("Groq API call failed")
-            raise TestGenerationError(f"Groq API error: {exc}") from exc
+            return TestCaseBatch.model_validate(response).model_dump_json()
+        except TestGenerationError:
+            raise
+        except Exception as error:
+            logger.exception("Test-generation provider failed")
+            raise TestGenerationError("Test-generation provider failed") from error
 
-    def _parse_llm_output(self, raw_json: str) -> List[TestCase]:
-        """Parse the LLM JSON output into validated ``TestCase`` models.
-
-        The LLM is instructed to return a *pure* JSON array.  This method loads
-        the JSON, validates each element with the existing Pydantic schema and
-        returns the list.  Any validation error results in a ``TestGenerationError``.
-        """
+    def _parse_llm_output(self, raw_json: str) -> list[TestCase]:
         try:
             data = json.loads(raw_json)
-            if not isinstance(data, list):
-                raise ValueError("LLM output is not a JSON array")
-        except json.JSONDecodeError as exc:
-            logger.exception("Failed to decode LLM JSON output")
-            raise TestGenerationError("Invalid JSON returned by LLM") from exc
-        except ValueError as exc:
-            logger.exception("Unexpected LLM output structure")
-            raise TestGenerationError(str(exc)) from exc
+            if isinstance(data, list):  # Compatibility with early Stage 4 clients.
+                data = {"test_cases": data}
+            return TestCaseBatch.model_validate(data).test_cases
+        except (json.JSONDecodeError, TypeError, ValidationError) as error:
+            raise TestGenerationError("Invalid test-generation JSON") from error
 
-        test_cases: List[TestCase] = []
-        for idx, item in enumerate(data, start=1):
-            try:
-                case = TestCase.model_validate(item)
-                test_cases.append(case)
-            except Exception as exc:  # pragma: no cover – validation path
-                logger.exception("TestCase validation failed for element %d", idx)
-                raise TestGenerationError(
-                    f"Test case validation failed for element {idx}: {exc}"
-                ) from exc
-        return test_cases
-
-    # ---------------------------------------------------------------------
-    # Public API
-    # ---------------------------------------------------------------------
-    def generate(
-        self,
-        stage3_payload: Dict[str, Any],
-        categories: List[str] | None = None,
-    ) -> Dict[str, Any]:
-        """Run the full Stage 4 pipeline.
-
-        Parameters
-        ----------
-        stage3_payload:
-            The JSON payload produced by Stage 3.
-        categories:
-            Optional list of category names that the prompt should request the LLM
-            to cover.  If omitted, all known categories from the ``Category`` enum
-            are used.
-
-        Returns
-        -------
-        dict
-            A structured result containing the generated test cases and coverage
-            information.
-        """
-        if categories is None:
-            categories = [c.value for c in Category]
-        prompt = self._prompt_builder.build_prompt(stage3_payload, categories)
-        logger.debug("Prompt built for test generation (length=%d)", len(prompt))
-
-        raw_output = self._call_llm(prompt)
-        logger.debug("Raw LLM output received (first 200 chars): %s", raw_output[:200])
-
-        generated_cases = self._parse_llm_output(raw_output)
-        total_generated = len(generated_cases)
-        logger.info("LLM produced %d test case(s)", total_generated)
-
-        # Category classification (pure side‑effect, keeps original list order).
-        _ = self._category_engine.classify(generated_cases)
-
-        # Priority / severity assignment.
-        prioritized_cases = self._priority_engine.assign(generated_cases)
-
-        # Deduplication.
-        unique_cases = self._deduplicator.deduplicate(prioritized_cases)
-        total_after_dedup = len(unique_cases)
-        logger.info(
-            "Deduplication reduced cases from %d to %d",
-            total_generated,
-            total_after_dedup,
+    def generate(self, stage3_payload: dict[str, Any],
+                 categories: list[str] | None = None) -> dict[str, Any]:
+        requested = (
+            [category.value for category in Category]
+            if categories is None
+            else categories
         )
-
-        # Coverage analysis.
-        coverage_summary = self._coverage_analyzer.analyze(unique_cases)
-
-        result = {
-            "generated_test_cases": [case.model_dump() for case in unique_cases],
-            "coverage_summary": coverage_summary,
+        prompt = self._prompt_builder.build_prompt(stage3_payload, requested)
+        generated = self._parse_llm_output(self._call_llm(prompt))
+        total_generated = len(generated)
+        self._category_engine.classify(generated)  # Advisory; preserve case.category.
+        prioritized = self._priority_engine.assign(generated)
+        unique = self._deduplicator.deduplicate(prioritized)
+        return {
+            "generated_test_cases": [case.model_dump(mode="json") for case in unique],
+            "coverage_summary": self._coverage_analyzer.analyze(unique),
             "total_generated": total_generated,
-            "total_after_deduplication": total_after_dedup,
+            "total_after_deduplication": len(unique),
         }
-        return result
+
 
 __all__ = ["TestGenerationAgent", "TestGenerationError"]

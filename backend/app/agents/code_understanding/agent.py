@@ -8,6 +8,8 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.prompts.code_understanding import SYSTEM_PROMPT, build_user_prompt
+from app.schemas.test_case import TestGenerationResult
+from app.schemas.test_verification import TestVerificationResult
 
 
 class SourceFileContext(BaseModel):
@@ -137,6 +139,18 @@ class CodeUnderstandingResult(BaseModel):
     test_targets: list[TestTargetDescription] = Field(default_factory=list)
     ambiguities: list[AmbiguityDescription] = Field(default_factory=list)
     analyzed_files: list[AnalyzedFileDescription] = Field(default_factory=list)
+
+
+class CodeUnderstandingWithTestsResult(CodeUnderstandingResult):
+    """Stage 3 artifact enriched by the integrated Stage 4 pipeline."""
+
+    test_generation: TestGenerationResult
+
+
+class CodeUnderstandingWithVerificationResult(CodeUnderstandingWithTestsResult):
+    """Stage 3 and 4 artifacts enriched by optional Stage 5 verification."""
+
+    test_verification: TestVerificationResult
 
 
 class StructuredOutputClient(Protocol):

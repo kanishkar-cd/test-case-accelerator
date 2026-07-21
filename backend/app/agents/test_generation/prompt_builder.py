@@ -1,4 +1,4 @@
-import os
+from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 class PromptBuilder:
@@ -12,7 +12,7 @@ class PromptBuilder:
 
     def __init__(self, template_name: str = "test_generation.jinja2"):
         # Resolve the absolute path to the prompts directory relative to this file
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..", "prompts"))
+        base_dir = Path(__file__).resolve().parents[2] / "prompts"
         self.env = Environment(
             loader=FileSystemLoader(base_dir),
             autoescape=select_autoescape(["html", "xml"]),

@@ -40,8 +40,8 @@ class PriorityEngine:
         updated_cases: List[TestCase] = []
         for case in test_cases:
             title_desc = f"{case.title} {case.description}".lower()
-            priority = self._select_enum(title_desc, self._priority_map, Priority.MEDIUM)
-            severity = self._select_enum(title_desc, self._severity_map, Severity.MINOR)
+            priority = self._select_enum(title_desc, self._priority_map, case.priority)
+            severity = self._select_enum(title_desc, self._severity_map, case.severity)
             updated_case = case.model_copy(update={"priority": priority, "severity": severity})
             logger.debug(
                 "Assigned priority %s and severity %s to test case %s",

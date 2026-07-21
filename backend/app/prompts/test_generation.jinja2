@@ -1,0 +1,11 @@
+Generate test cases from the following code-understanding result.
+
+Cover these categories: {{ categories | join(", ") }}.
+
+Return one JSON object with exactly this shape:
+{"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "functional", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": null}]}
+
+Use only the requested category values and valid priority and severity values. Return JSON only.
+
+Code-understanding result:
+{{ payload | tojson }}
