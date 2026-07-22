@@ -1,20 +1,46 @@
 import { useEffect, useState } from 'react'
-import { BarChart3, Bell, Box, Braces, ChevronDown, CircleUserRound, Code2, Download, FileCheck2, FolderKanban, Gauge, LayoutDashboard, Menu, Moon, Search, Settings, ShieldCheck, Sun, Upload, X } from 'lucide-react'
+import { BarChart3, Braces, ChevronDown, CircleUserRound, Clock3, FileCheck2, FolderKanban, LayoutDashboard, Menu, Moon, PanelLeftClose, PanelLeftOpen, Settings, Sun, X } from 'lucide-react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { useAppState } from '../state/app-state'
-import { Button } from './ui'; import { UploadModal } from './UploadModal'
+import { UploadModal } from './UploadModal'
 
 const nav = [
-  ['Overview', '/', LayoutDashboard], ['Projects', '/projects', FolderKanban], ['Pipeline', '/pipeline/dependencies', Gauge],
-  ['Dependency Analysis', '/pipeline/dependencies', Box, true], ['Code Understanding', '/pipeline/understanding', Code2, true], ['Test Generation', '/pipeline/generation', Braces, true],
-  ['Test Verification', '/pipeline/verification', FileCheck2, true], ['Coverage & Quality', '/pipeline/quality', BarChart3, true], ['Export', '/export', Download], ['Settings', '/settings', Settings],
+  ['Dashboard', '/', LayoutDashboard],
+  ['Projects', '/projects', FolderKanban],
+  ['Test Cases', '/test-cases', FileCheck2],
+  ['Reports', '/reports', BarChart3],
+  ['History', '/history', Clock3],
+  ['Settings', '/settings', Settings],
 ] as const
+
 export function AppShell() {
-  const state = useAppState(); const navigate = useNavigate(); const [mobile, setMobile] = useState(false); const [dark, setDark] = useState(false)
-  useEffect(() => { api.projects(0, 100).then((r) => state.setProjects(r.items)).catch(() => undefined) }, [])
-  useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light' }, [dark])
-  return <div className="app-shell"><aside className={mobile ? 'sidebar open' : 'sidebar'}><div className="brand"><span><Braces size={19} /></span><strong>TestForge</strong><button onClick={() => setMobile(false)}><X size={18} /></button></div><nav>{nav.map(([label, to, Icon, nested]) => <NavLink end={to === '/'} key={label} to={to} className={({ isActive }) => `${nested ? 'nested ' : ''}${isActive ? 'active' : ''}`}><Icon size={18} /><span>{label}</span></NavLink>)}<div className="disabled-nav"><ShieldCheck size={18} /><span>Runtime Validation</span><em>Coming Soon</em></div></nav></aside>
-    <div className="app-body"><header className="topbar"><button className="mobile-menu" onClick={() => setMobile(true)}><Menu size={20} /></button><button className="project-select" onClick={() => navigate('/projects')}><span>{state.projects.find((p) => p.id === state.activeProjectId)?.name ?? 'Select project'}</span><ChevronDown size={16} /></button><div className="global-search"><Search size={18} /><input aria-label="Global search" placeholder="Search projects…" /></div><button className="icon-button" onClick={() => setDark(!dark)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button><button className="icon-button"><Bell size={18} /></button><CircleUserRound size={30} className="profile" /><Button onClick={() => state.setUploadOpen(true)}><Upload size={17} /> Upload project</Button></header><main><Outlet /></main></div><UploadModal />
+  const state = useAppState()
+  const navigate = useNavigate()
+  const [mobile, setMobile] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebarCollapsed') === 'true')
+  const [dark, setDark] = useState(() => localStorage.getItem('theme') === 'dark')
+  useEffect(() => { api.projects(0, 100).then((response) => state.setProjects(response.items)).catch(() => undefined) }, [])
+  useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; localStorage.setItem('theme', dark ? 'dark' : 'light') }, [dark])
+  const toggleCollapsed = () => { setCollapsed((value) => { localStorage.setItem('sidebarCollapsed', String(!value)); return !value }) }
+
+  return <div className={`app-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
+    <aside className={`sidebar ${mobile ? 'open' : ''}`}>
+      <div className="brand"><span><Braces size={19} /></span><strong>TestForge</strong><button className="mobile-close" aria-label="Close navigation" onClick={() => setMobile(false)}><X size={18} /></button></div>
+      <nav aria-label="Primary navigation">{nav.map(([label, to, Icon]) => <NavLink end={to === '/'} key={label} to={to} title={collapsed ? label : undefined} onClick={() => setMobile(false)} className={({ isActive }) => isActive ? 'active' : ''}><Icon size={19} /><span>{label}</span></NavLink>)}</nav>
+      <button className="collapse-control" onClick={toggleCollapsed} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}>{collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}<span>Collapse</span></button>
+    </aside>
+    {mobile && <button className="sidebar-scrim" aria-label="Close navigation" onClick={() => setMobile(false)} />}
+    <div className="app-body">
+      <header className="topbar">
+        <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobile(true)}><Menu size={20} /></button>
+        <button className="project-select" onClick={() => navigate('/projects')}><span>{state.projects.find((project) => project.id === state.activeProjectId)?.name ?? 'Choose a project'}</span><ChevronDown size={16} /></button>
+        <div className="topbar-spacer" />
+        <button className="icon-button" aria-label="Toggle color theme" onClick={() => setDark(!dark)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
+        <CircleUserRound size={30} className="profile" aria-label="User profile" />
+      </header>
+      <main><Outlet /></main>
+    </div>
+    <UploadModal />
   </div>
 }
