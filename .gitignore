@@ -40,6 +40,10 @@ Desktop.ini
 *.rdb
 *.aof
 
+# User-uploaded project storage
+/backend/storage/
+/storage/
+
 # Local tooling
 .tox/
 .nox/
