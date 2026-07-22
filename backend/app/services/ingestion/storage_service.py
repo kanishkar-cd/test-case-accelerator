@@ -3,6 +3,7 @@ import shutil
 import stat
 import uuid
 from pathlib import Path
+from pathlib import PurePosixPath
 
 from app.core.config import settings
 
@@ -33,6 +34,55 @@ class StorageService:
         project_directory = self.get_project_directory(project_id)
         project_directory.mkdir(parents=False, exist_ok=False)
         return project_directory
+
+    def to_relative_path(self, path: Path) -> str:
+        """Return a portable storage-root-relative database path."""
+        resolved_path = path.resolve(strict=False)
+        if not resolved_path.is_relative_to(self._storage_root):
+            raise ValueError("Storage path is outside the storage root")
+        return resolved_path.relative_to(self._storage_root).as_posix()
+
+    def resolve_project_directory(
+        self,
+        project_id: uuid.UUID,
+        stored_path: str,
+    ) -> Path:
+        project_directory = self.resolve_project_path(project_id, stored_path)
+        expected_directory = self.get_project_directory(project_id)
+        if project_directory != expected_directory:
+            raise ValueError("Stored project path does not identify the project root")
+        return project_directory
+
+    def resolve_project_path(
+        self,
+        project_id: uuid.UUID,
+        stored_path: str,
+    ) -> Path:
+        """Resolve portable or legacy absolute storage paths for one project."""
+        normalized_path = stored_path.strip().replace("\\", "/")
+        if not normalized_path:
+            raise ValueError("Stored project path is empty")
+
+        parts = PurePosixPath(normalized_path).parts
+        project_token = str(project_id)
+        try:
+            project_index = next(
+                index
+                for index, part in enumerate(parts)
+                if part.lower() == project_token
+            )
+        except StopIteration as error:
+            raise ValueError(
+                "Stored path does not belong to the requested project"
+            ) from error
+
+        relative_parts = parts[project_index:]
+        candidate = self._storage_root.joinpath(*relative_parts)
+        resolved_candidate = self._validated_storage_directory(candidate)
+        project_directory = self.get_project_directory(project_id)
+        if not resolved_candidate.is_relative_to(project_directory):
+            raise ValueError("Stored path escapes the managed project directory")
+        return resolved_candidate
 
     def project_directory_exists(self, project_id: uuid.UUID) -> bool:
         project_directory = self.get_project_directory(project_id)

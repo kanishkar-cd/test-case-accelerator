@@ -73,7 +73,9 @@ class UploadService:
                 description=description,
                 source_type=ProjectSourceType.ZIP,
                 github_url=None,
-                storage_path=str(project_directory),
+                storage_path=self._storage_service.to_relative_path(
+                    project_directory
+                ),
                 status=ProjectStatus.UPLOADED,
             )
             return self._project_repository.create(project)

@@ -22,7 +22,7 @@ def _service(tmp_path: Path) -> tuple[GitHubCloneService, MagicMock, StorageServ
 
 
 def test_valid_github_url(tmp_path: Path, mocker: MockerFixture) -> None:
-    service, repository, _ = _service(tmp_path)
+    service, repository, storage = _service(tmp_path)
     clone_from = mocker.patch(
         "app.services.ingestion.github_clone_service.Repo.clone_from"
     )
@@ -32,9 +32,10 @@ def test_valid_github_url(tmp_path: Path, mocker: MockerFixture) -> None:
     assert project.github_url == "https://github.com/openai/example"
     assert project.source_type is ProjectSourceType.GITHUB
     assert project.status is ProjectStatus.UPLOADED
+    assert project.storage_path == str(project.id)
     clone_from.assert_called_once_with(
         "https://github.com/openai/example",
-        Path(project.storage_path) / "source",
+        storage.get_project_directory(project.id) / "source",
         depth=1,
         single_branch=True,
         env={"GIT_TERMINAL_PROMPT": "0"},

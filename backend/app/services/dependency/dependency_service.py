@@ -48,14 +48,15 @@ class DependencyService:
         if project is None:
             return None
 
-        project_directory = self._storage_service.get_project_directory(project_id)
-        if Path(project.storage_path).resolve() != project_directory:
-            raise ValueError("Project storage path does not match managed storage")
+        project_directory = self._storage_service.resolve_project_directory(
+            project_id,
+            project.storage_path,
+        )
         source_directory = project_directory / "source"
 
         run = self._dependency_repository.create_run(
             project_id=project.id,
-            project_path=str(source_directory),
+            project_path=self._storage_service.to_relative_path(source_directory),
         )
         try:
             self._project_repository.update_status(
@@ -67,7 +68,16 @@ class DependencyService:
                 raise NoSupportedSourceFilesError(
                     "No supported source files were found in the repository."
                 )
-            metadata = self._metadata_service.generate(files)
+            metadata = [
+                item.model_copy(
+                    update={
+                        "path": self._storage_service.to_relative_path(
+                            Path(item.path)
+                        )
+                    }
+                )
+                for item in self._metadata_service.generate(files)
+            ]
             edges = [
                 (str(file_path), str(resolved_path))
                 for file_path in files

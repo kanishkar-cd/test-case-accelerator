@@ -15,7 +15,7 @@ class FileMetadata(BaseModel):
     """Metadata information for a single source file.
 
     Attributes:
-        path: Absolute filesystem path of the file.
+        path: Portable path relative to the configured storage root.
         language: Detected programming language.
         is_entry_point: ``True`` if the file is an entry point.
         imports: List of import strings found in the file.
@@ -23,7 +23,7 @@ class FileMetadata(BaseModel):
         functions: List of function names defined in the file.
     """
 
-    path: str = Field(..., description="Absolute file path")
+    path: str = Field(..., description="Storage-root-relative file path")
     language: str = Field(..., description="Detected programming language")
     is_entry_point: bool = Field(False, description="Whether the file is an entry point")
     imports: List[str] = Field(default_factory=list, description="Import statements found in the file")

@@ -23,12 +23,12 @@ class AnalysisStatusEnum(str, PyEnum):
 class DependencyRequest(BaseModel):
     """Request model to trigger a dependency discovery run.
 
-    ``project_id`` is supplied by Stage 1. ``project_path`` is the absolute
-    filesystem location of the uploaded backend project.
+    ``project_id`` is supplied by Stage 1. ``project_path`` is relative to the
+    configured storage root.
     """
 
     project_id: str = Field(..., description="Identifier of the project from Stage 1")
-    project_path: str = Field(..., description="Absolute path to the project's root directory")
+    project_path: str = Field(..., description="Storage-root-relative source path")
 
 
 class DependencyResponse(BaseModel):

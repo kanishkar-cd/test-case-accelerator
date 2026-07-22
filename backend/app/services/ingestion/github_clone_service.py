@@ -51,7 +51,9 @@ class GitHubCloneService:
                 description=description,
                 source_type=ProjectSourceType.GITHUB,
                 github_url=repository_url,
-                storage_path=str(project_directory),
+                storage_path=self._storage_service.to_relative_path(
+                    project_directory
+                ),
                 status=ProjectStatus.UPLOADED,
             )
             return self._project_repository.create(project)

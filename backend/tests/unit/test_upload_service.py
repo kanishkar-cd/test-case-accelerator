@@ -42,14 +42,19 @@ def _service(tmp_path: Path) -> tuple[UploadService, MagicMock, StorageService]:
 
 
 def test_valid_zip_upload(tmp_path: Path) -> None:
-    service, repository, _ = _service(tmp_path)
+    service, repository, storage = _service(tmp_path)
 
     project = service.upload_project(_zip_upload({"main.py": b"print('ok')"}), "demo")
 
     assert project.source_type is ProjectSourceType.ZIP
     assert project.status is ProjectStatus.UPLOADED
-    assert (Path(project.storage_path) / "archive.zip").is_file()
-    assert (Path(project.storage_path) / "source" / "main.py").is_file()
+    assert project.storage_path == str(project.id)
+    project_directory = storage.resolve_project_directory(
+        project.id,
+        project.storage_path,
+    )
+    assert (project_directory / "archive.zip").is_file()
+    assert (project_directory / "source" / "main.py").is_file()
     repository.create.assert_called_once_with(project)
 
 

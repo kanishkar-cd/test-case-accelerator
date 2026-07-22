@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.database.models.project import ProjectStatus
+from app.schemas.file_metadata import FileMetadata
 from app.services.dependency.dependency_service import (
     DependencyService,
     NoSupportedSourceFilesError,
@@ -36,15 +37,22 @@ def test_run_uses_stage_one_managed_source_directory(tmp_path: Path) -> None:
         import_resolver=Mock(resolve=Mock(return_value=[])),
         graph_builder=Mock(),
         backend_filter=Mock(filter=Mock(return_value=[source_file])),
-        metadata_service=Mock(generate=Mock(return_value=[])),
+        metadata_service=Mock(
+            generate=Mock(
+                return_value=[
+                    FileMetadata(path=str(source_file), language="python")
+                ]
+            )
+        ),
     )
 
     assert service.run(project_id) is run
     dependency_repository.create_run.assert_called_once_with(
         project_id=project_id,
-        project_path=str(source_directory),
+        project_path=f"{project_id}/source",
     )
-    dependency_repository.complete.assert_called_once_with(run, [])
+    persisted_metadata = dependency_repository.complete.call_args.args[1]
+    assert persisted_metadata[0].path == f"{project_id}/source/main.py"
     assert project_repository.update_status.call_args_list[-1].args == (
         project_id,
         ProjectStatus.READY,
@@ -70,7 +78,7 @@ def test_run_rejects_storage_path_outside_managed_project(tmp_path: Path) -> Non
         metadata_service=Mock(),
     )
 
-    with pytest.raises(ValueError, match="managed storage"):
+    with pytest.raises(ValueError, match="requested project"):
         service.run(project_id)
 
 

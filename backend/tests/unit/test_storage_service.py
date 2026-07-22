@@ -73,3 +73,45 @@ def test_rejects_symbolic_link_project_directory(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="symbolic link"):
         service.get_project_directory(project_id)
+
+
+def test_stores_and_resolves_relative_project_paths(tmp_path: Path) -> None:
+    service = StorageService(tmp_path / "storage")
+    project_id = uuid.uuid4()
+    project_directory = service.create_project_directory(project_id)
+
+    stored_path = service.to_relative_path(project_directory)
+
+    assert stored_path == str(project_id)
+    assert service.resolve_project_directory(project_id, stored_path) == (
+        project_directory
+    )
+
+
+def test_resolves_legacy_absolute_path_after_storage_relocation(
+    tmp_path: Path,
+) -> None:
+    service = StorageService(tmp_path / "new-storage")
+    project_id = uuid.uuid4()
+    project_directory = service.create_project_directory(project_id)
+    source_directory = project_directory / "source"
+    source_directory.mkdir()
+    source_file = source_directory / "main.py"
+    source_file.write_text("pass\n", encoding="utf-8")
+    legacy_path = f"D:\\old-app\\storage\\projects\\{project_id}\\source\\main.py"
+
+    resolved = service.resolve_project_path(project_id, legacy_path)
+
+    assert resolved == source_file
+
+
+def test_rejects_relative_path_that_escapes_project(tmp_path: Path) -> None:
+    service = StorageService(tmp_path / "storage")
+    project_id = uuid.uuid4()
+    service.create_project_directory(project_id)
+
+    with pytest.raises(ValueError, match="escapes"):
+        service.resolve_project_path(
+            project_id,
+            f"{project_id}/../another-project/source.py",
+        )

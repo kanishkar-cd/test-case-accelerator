@@ -427,11 +427,13 @@ class CodeUnderstandingService:
         project_id: uuid.UUID,
         stored_path: str,
     ) -> Path:
-        project_directory = self._storage_service.get_project_directory(project_id)
-        if Path(stored_path).resolve() != project_directory:
-            raise InvalidSourcePathError(
-                "Project storage path does not match managed storage"
+        try:
+            project_directory = self._storage_service.resolve_project_directory(
+                project_id,
+                stored_path,
             )
+        except ValueError as error:
+            raise InvalidSourcePathError(str(error)) from error
 
         source_directory = (project_directory / "source").resolve()
         if not source_directory.is_dir():
@@ -453,7 +455,13 @@ class CodeUnderstandingService:
             discovered_files,
             key=lambda item: item.path,
         ):
-            file_path = Path(discovered_file.path).resolve()
+            try:
+                file_path = self._storage_service.resolve_project_path(
+                    project_id,
+                    discovered_file.path,
+                )
+            except ValueError as error:
+                raise InvalidSourcePathError(str(error)) from error
             if not file_path.is_relative_to(source_directory):
                 raise InvalidSourcePathError(
                     "Discovered file is outside managed project storage"
