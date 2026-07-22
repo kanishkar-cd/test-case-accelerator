@@ -2,8 +2,14 @@
 
 import json
 import logging
+import math
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 import os
 import time
+import threading
+import uuid
+from collections import deque
 from collections.abc import Callable
 
 from openai import (
@@ -19,6 +25,118 @@ from openai import OpenAI
 logger = logging.getLogger(__name__)
 
 
+class RollingTokenBudget:
+    """Thread-safe trailing-window token ledger shared across API requests."""
+
+    def __init__(
+        self, limit: int, *, request_limit: int | None = None,
+        window_seconds: float = 60, clock=time.monotonic,
+    ):
+        self.limit = limit
+        self.request_limit = request_limit
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._entries: deque[tuple[str, float, int]] = deque()
+        self._lock = threading.Lock()
+
+    def reserve(self, tokens: int) -> str | None:
+        with self._lock:
+            self._prune()
+            if (
+                sum(item[2] for item in self._entries) + tokens > self.limit
+                or (
+                    self.request_limit is not None
+                    and len(self._entries) >= self.request_limit
+                )
+            ):
+                return None
+            reservation = uuid.uuid4().hex
+            self._entries.append((reservation, self._clock(), tokens))
+            return reservation
+
+    def settle(self, reservation: str, actual_tokens: int) -> None:
+        with self._lock:
+            now = self._clock()
+            self._entries = deque(
+                (key, timestamp, actual_tokens if key == reservation else tokens)
+                for key, timestamp, tokens in self._entries
+            )
+            self._prune(now)
+
+    def release(self, reservation: str) -> None:
+        with self._lock:
+            self._entries = deque(
+                item for item in self._entries if item[0] != reservation
+            )
+
+    def used(self) -> int:
+        with self._lock:
+            self._prune()
+            return sum(item[2] for item in self._entries)
+
+    def request_count(self) -> int:
+        with self._lock:
+            self._prune()
+            return len(self._entries)
+
+    def _prune(self, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
+        while self._entries and now - self._entries[0][1] >= self._window_seconds:
+            self._entries.popleft()
+
+
+class ReasoningUsageProfile:
+    """Running provider/model reasoning overhead used for future budgets."""
+
+    def __init__(self) -> None:
+        self._samples = 0
+        self._reasoning_tokens = 0
+        self._lock = threading.Lock()
+
+    def completion_budget(self, raw_output_tokens: int, *, reasoning_model: bool) -> int:
+        if not reasoning_model:
+            return raw_output_tokens
+        with self._lock:
+            if self._samples == 0:
+                return raw_output_tokens * 4
+            average = self._reasoning_tokens / self._samples
+        return math.ceil(raw_output_tokens + average * 1.75 + 256)
+
+    def observe(self, reasoning_tokens: int) -> None:
+        if reasoning_tokens < 0:
+            return
+        with self._lock:
+            self._samples += 1
+            self._reasoning_tokens += reasoning_tokens
+
+    @property
+    def average(self) -> float:
+        with self._lock:
+            return self._reasoning_tokens / self._samples if self._samples else 0.0
+
+
+_TOKEN_BUDGETS: dict[tuple[str, str, int, int | None], RollingTokenBudget] = {}
+_TOKEN_BUDGETS_LOCK = threading.Lock()
+_REASONING_PROFILES: dict[tuple[str, str], ReasoningUsageProfile] = {}
+
+
+def _shared_token_budget(
+    provider: str, model: str, limit: int, request_limit: int | None
+) -> RollingTokenBudget:
+    key = (provider, model, limit, request_limit)
+    with _TOKEN_BUDGETS_LOCK:
+        return _TOKEN_BUDGETS.setdefault(
+            key, RollingTokenBudget(limit, request_limit=request_limit)
+        )
+
+
+def _shared_reasoning_profile(provider: str, model: str) -> ReasoningUsageProfile:
+    with _TOKEN_BUDGETS_LOCK:
+        return _REASONING_PROFILES.setdefault(
+            (provider, model), ReasoningUsageProfile()
+        )
+
+
 class StructuredOutputClientError(RuntimeError):
     """Base error raised by the Stage 3 LLM provider boundary."""
 
@@ -27,20 +145,87 @@ class MalformedStructuredResponseError(StructuredOutputClientError):
     """Raised when the provider returns no validated structured output."""
 
 
+class TruncatedStructuredResponseError(MalformedStructuredResponseError):
+    """Raised when a provider stops because the completion token limit was hit."""
+
+
+class ProviderTokenBudgetError(StructuredOutputClientError):
+    """Raised before dispatch when a provider cannot fit a useful completion."""
+
+
+class AllProvidersExhaustedError(StructuredOutputClientError):
+    """Raised after every configured structured-output provider has failed."""
+
+    def __init__(self, reason: str, *, last_error: Exception) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.last_error = last_error
+
+
+class ProviderCooldownRegistry:
+    """Process-wide cooldown deadlines for temporarily exhausted providers."""
+
+    def __init__(self, *, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._deadlines: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def start(self, provider: str, duration: float) -> None:
+        with self._lock:
+            self._deadlines[provider] = max(
+                self._deadlines.get(provider, 0), self._clock() + duration
+            )
+
+    def remaining(self, provider: str) -> float:
+        with self._lock:
+            return max(0.0, self._deadlines.get(provider, 0) - self._clock())
+
+
+_PROVIDER_COOLDOWNS = ProviderCooldownRegistry()
+
+
 class GroqStructuredOutputClient:
     """Generate structured output through Groq's OpenAI-compatible API."""
 
-    def __init__(self, client: OpenAI, model: str) -> None:
+    def __init__(
+        self,
+        client: OpenAI,
+        model: str,
+        *,
+        max_completion_tokens: int | None = None,
+        model_max_output_tokens: int | None = None,
+        tokens_per_minute: int | None = None,
+        token_reserve: int = 256,
+        rolling_token_budget: RollingTokenBudget | None = None,
+        requests_per_minute: int | None = None,
+        reasoning_usage_profile: ReasoningUsageProfile | None = None,
+    ) -> None:
         self._client = client
         self._model = model
         try:
-            self._max_completion_tokens = int(
-                os.getenv("MAX_COMPLETION_TOKENS", "4096")
+            self._max_completion_tokens = (
+                max_completion_tokens
+                if max_completion_tokens is not None
+                else int(os.getenv("MAX_COMPLETION_TOKENS", "4096"))
             )
         except ValueError as error:
             raise ValueError("MAX_COMPLETION_TOKENS must be an integer") from error
         if self._max_completion_tokens <= 0:
             raise ValueError("MAX_COMPLETION_TOKENS must be greater than zero")
+        self._model_max_output_tokens = model_max_output_tokens
+        self._tokens_per_minute = tokens_per_minute
+        self._token_reserve = token_reserve
+        self._rolling_token_budget = rolling_token_budget or (
+            _shared_token_budget(
+                self._provider_name(), model, tokens_per_minute,
+                requests_per_minute,
+            )
+            if tokens_per_minute is not None
+            else None
+        )
+        self._reasoning_usage_profile = reasoning_usage_profile or (
+            _shared_reasoning_profile(self._provider_name(), model)
+        )
 
     def generate_structured(
         self,
@@ -48,6 +233,7 @@ class GroqStructuredOutputClient:
         system_prompt: str,
         user_prompt: str,
         response_model: type[BaseModel],
+        max_completion_tokens: int | None = None,
     ) -> BaseModel:
         schema = json.dumps(
             response_model.model_json_schema(),
@@ -55,14 +241,71 @@ class GroqStructuredOutputClient:
             separators=(",", ":"),
         )
         provider = self._provider_name()
+        prompt_tokens = self._estimate_tokens(system_prompt, user_prompt, schema)
+        reasoning_model = "gpt-oss" in self._model.casefold()
+        raw_output_tokens = max_completion_tokens or (
+            max(1, self._max_completion_tokens // 4)
+            if reasoning_model
+            else self._max_completion_tokens
+        )
+        requested_tokens = min(
+            self._reasoning_usage_profile.completion_budget(
+                raw_output_tokens,
+                reasoning_model=reasoning_model,
+            ),
+            self._max_completion_tokens,
+            self._model_max_output_tokens or self._max_completion_tokens,
+        )
+        available_tokens = (
+            self._tokens_per_minute - prompt_tokens - self._token_reserve
+            if self._tokens_per_minute is not None
+            else requested_tokens
+        )
+        effective_tokens = min(requested_tokens, available_tokens)
+        if effective_tokens < 512:
+            logger.warning(
+                "Structured-output preflight rejected provider=%s model=%s "
+                "estimated_prompt_tokens=%d requested_completion_tokens=%d "
+                "tokens_per_minute=%s available_completion_tokens=%d",
+                provider, self._model, prompt_tokens, requested_tokens,
+                self._tokens_per_minute, effective_tokens,
+            )
+            raise ProviderTokenBudgetError(
+                f"{provider} token budget cannot fit this structured request"
+            )
+        estimated_total_tokens = prompt_tokens + effective_tokens
+        reservation = (
+            self._rolling_token_budget.reserve(estimated_total_tokens)
+            if self._rolling_token_budget is not None
+            else "untracked"
+        )
+        if reservation is None:
+            logger.info(
+                "Structured-output rolling-window preflight skipped provider=%s "
+                "model=%s used_tokens=%d used_requests=%d "
+                "requested_total_tokens=%d token_limit=%d request_limit=%s",
+                provider, self._model, self._rolling_token_budget.used(),
+                self._rolling_token_budget.request_count(), estimated_total_tokens,
+                self._rolling_token_budget.limit,
+                self._rolling_token_budget.request_limit,
+            )
+            raise ProviderTokenBudgetError(
+                f"{provider} rolling token budget is exhausted"
+            )
         logger.info(
             "Structured-output request provider=%s model=%s prompt_length=%d "
-            "schema_length=%d max_completion_tokens=%d",
+            "schema_length=%d estimated_prompt_tokens=%d "
+            "raw_output_tokens=%d reasoning_overhead_average=%.2f "
+            "requested_completion_tokens=%d effective_completion_tokens=%d "
+            "tokens_per_minute=%s",
             provider,
             self._model,
             len(system_prompt) + len(user_prompt),
             len(schema),
-            self._max_completion_tokens,
+            prompt_tokens, raw_output_tokens,
+            self._reasoning_usage_profile.average,
+            requested_tokens, effective_tokens,
+            self._tokens_per_minute,
         )
         try:
             response = self._client.chat.completions.create(
@@ -75,9 +318,16 @@ class GroqStructuredOutputClient:
                     },
                 ],
                 response_format={"type": "json_object"},
-                max_completion_tokens=self._max_completion_tokens,
+                max_completion_tokens=effective_tokens,
+                **(
+                    {"reasoning_effort": "low"}
+                    if "gpt-oss" in self._model.casefold()
+                    else {}
+                ),
             )
         except BadRequestError as error:
+            if self._rolling_token_budget is not None:
+                self._rolling_token_budget.release(reservation)
             logger.error(
                 "Structured-output provider=%s model=%s rejected response "
                 "metadata=%s failed_generation=%s",
@@ -87,6 +337,37 @@ class GroqStructuredOutputClient:
                 self._raw_error_response(error),
             )
             raise
+        except Exception:
+            if self._rolling_token_budget is not None:
+                self._rolling_token_budget.release(reservation)
+            raise
+        if self._rolling_token_budget is not None:
+            usage = getattr(response, "usage", None)
+            prompt_usage = getattr(usage, "prompt_tokens", 0)
+            completion_usage = getattr(usage, "completion_tokens", 0)
+            actual_tokens = sum(
+                item if isinstance(item, int) else 0
+                for item in (prompt_usage, completion_usage)
+            )
+            self._rolling_token_budget.settle(
+                reservation, actual_tokens or estimated_total_tokens
+            )
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        reasoning_tokens = getattr(details, "reasoning_tokens", 0)
+        if isinstance(details, dict):
+            reasoning_tokens = details.get("reasoning_tokens", 0)
+        reasoning_reported = isinstance(reasoning_tokens, int)
+        if not reasoning_reported:
+            reasoning_tokens = 0
+        if reasoning_reported:
+            self._reasoning_usage_profile.observe(reasoning_tokens)
+        logger.info(
+            "Structured-output usage provider=%s model=%s reasoning_tokens=%d "
+            "average_reasoning_tokens=%.2f usage=%s",
+            provider, self._model, reasoning_tokens,
+            self._reasoning_usage_profile.average, usage,
+        )
         try:
             content = response.choices[0].message.content
         except (AttributeError, IndexError, TypeError) as error:
@@ -97,10 +378,20 @@ class GroqStructuredOutputClient:
             raise MalformedStructuredResponseError(
                 "The LLM returned no structured result"
             )
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.error(
+                "Structured response truncated due to token limit provider=%s "
+                "model=%s max_completion_tokens=%d usage=%s response_id=%s",
+                provider, self._model, effective_tokens,
+                getattr(response, "usage", None), getattr(response, "id", None),
+            )
+            raise TruncatedStructuredResponseError(
+                "Structured response truncated due to token limit"
+            )
         try:
             return response_model.model_validate_json(content)
         except ValidationError as error:
-            choice = response.choices[0]
             logger.error("Invalid raw structured provider response: %s", content)
             logger.error(
                 "Structured response validation metadata provider=%s model=%s "
@@ -130,6 +421,11 @@ class GroqStructuredOutputClient:
         return "openai-compatible"
 
     @staticmethod
+    def _estimate_tokens(system_prompt: str, user_prompt: str, schema: str) -> int:
+        # Conservative tokenizer-independent approximation used only for preflight.
+        return max(1, (len(system_prompt) + len(user_prompt) + len(schema) + 3) // 4)
+
+    @staticmethod
     def _raw_error_response(error: BadRequestError) -> object:
         body = getattr(error, "body", None)
         if body is not None:
@@ -149,6 +445,15 @@ def is_transient_provider_error(error: Exception) -> bool:
     return isinstance(error, APIStatusError) and error.status_code >= 500
 
 
+def is_rate_limit_error(error: Exception) -> bool:
+    if isinstance(error, RateLimitError):
+        return True
+    if isinstance(error, APIStatusError) and error.status_code in {413, 429}:
+        return True
+    body = getattr(error, "body", None)
+    return "rate_limit" in str(body).casefold() or "tokens_per_minute" in str(body).casefold()
+
+
 class ResilientStructuredOutputClient:
     """Apply deterministic retry and provider failover to structured requests."""
 
@@ -163,6 +468,7 @@ class ResilientStructuredOutputClient:
         retry_base_delay: float = 0.25,
         max_retry_delay: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
+        cooldown_registry: ProviderCooldownRegistry | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -177,6 +483,7 @@ class ResilientStructuredOutputClient:
         self._retry_base_delay = retry_base_delay
         self._max_retry_delay = max_retry_delay
         self._sleep = sleep
+        self._cooldowns = cooldown_registry or _PROVIDER_COOLDOWNS
 
     def generate_structured(
         self,
@@ -184,26 +491,52 @@ class ResilientStructuredOutputClient:
         system_prompt: str,
         user_prompt: str,
         response_model: type[BaseModel],
+        max_completion_tokens: int | None = None,
     ) -> BaseModel:
         request = {
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
             "response_model": response_model,
+            "max_completion_tokens": max_completion_tokens,
         }
         try:
             return self._attempt_provider(
                 self._primary, self._primary_name, request, self._max_attempts
             )
         except Exception as error:
-            if not is_transient_provider_error(error) or self._fallback is None:
-                raise
+            if self._fallback is None:
+                reason = (
+                    "all_providers_rate_limited"
+                    if is_rate_limit_error(error)
+                    else "all_providers_unavailable"
+                )
+                raise AllProvidersExhaustedError(
+                    reason, last_error=error
+                ) from error
             logger.warning(
                 "Switching structured-output provider from %s to %s after %s",
                 self._primary_name,
                 self._fallback_name,
                 type(error).__name__,
             )
-        return self._attempt_provider(self._fallback, self._fallback_name, request, 1)
+        try:
+            return self._attempt_provider(
+                self._fallback, self._fallback_name, request, self._max_attempts
+            )
+        except Exception as error:
+            reason = (
+                "all_providers_rate_limited"
+                if is_rate_limit_error(error)
+                else "all_providers_unavailable"
+            )
+            logger.error(
+                "All structured-output providers exhausted reason=%s "
+                "last_provider=%s error=%s",
+                reason, self._fallback_name, type(error).__name__,
+            )
+            raise AllProvidersExhaustedError(
+                reason, last_error=error
+            ) from error
 
     def _attempt_provider(
         self,
@@ -214,29 +547,67 @@ class ResilientStructuredOutputClient:
     ) -> BaseModel:
         logger.info("Selected structured-output provider: %s", provider_name)
         for attempt in range(1, attempts + 1):
+            cooldown = self._cooldowns.remaining(provider_name)
+            if cooldown > 0 and attempt == 1:
+                logger.info(
+                    "Structured-output provider cooldown provider=%s "
+                    "retry_count=%d cooldown_seconds=%.2f",
+                    provider_name, attempt - 1, cooldown,
+                )
+                self._sleep(cooldown)
             try:
                 result = provider.generate_structured(**request)
                 logger.info("Final structured-output provider used: %s", provider_name)
                 return result
             except Exception as error:
+                rate_limited = is_rate_limit_error(error)
+                delay = self._retry_delay(error, attempt)
+                if rate_limited:
+                    self._cooldowns.start(provider_name, delay)
                 logger.warning(
-                    "Structured-output provider %s attempt %d/%d failed: %s",
+                    "Structured-output provider failed provider=%s retry_count=%d "
+                    "attempt=%d/%d error=%s cooldown_seconds=%.2f",
                     provider_name,
+                    attempt - 1,
                     attempt,
                     attempts,
                     type(error).__name__,
+                    delay if rate_limited else 0,
                 )
-                if not is_transient_provider_error(error) or attempt == attempts:
+                if (
+                    not (rate_limited or is_transient_provider_error(error))
+                    or attempt == attempts
+                ):
                     raise
-                delay = min(
-                    self._retry_base_delay * (2 ** (attempt - 1)),
-                    self._max_retry_delay,
-                )
                 logger.info(
-                    "Retrying structured-output provider %s (attempt %d/%d)",
-                    provider_name,
+                    "Retrying structured-output provider provider=%s "
+                    "retry_count=%d cooldown_seconds=%.2f attempt=%d/%d",
+                    provider_name, attempt, delay,
                     attempt + 1,
                     attempts,
                 )
                 self._sleep(delay)
         raise AssertionError("Provider attempt loop did not return or raise")
+
+    def _retry_delay(self, error: Exception, attempt: int) -> float:
+        backoff = min(
+            self._retry_base_delay * (2 ** (attempt - 1)), self._max_retry_delay
+        )
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None)
+        retry_after = headers.get("retry-after") if headers else None
+        if retry_after is None:
+            return backoff
+        try:
+            return max(backoff, float(retry_after))
+        except (TypeError, ValueError):
+            try:
+                deadline = parsedate_to_datetime(str(retry_after))
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=timezone.utc)
+                return max(
+                    backoff,
+                    (deadline - datetime.now(timezone.utc)).total_seconds(),
+                )
+            except (TypeError, ValueError, OverflowError):
+                return backoff

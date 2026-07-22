@@ -2,6 +2,8 @@ import json
 from unittest.mock import Mock
 
 import pytest
+import httpx
+from openai import RateLimitError
 
 from app.agents.test_generation.test_generation_agent import (
     TestGenerationAgent as GenerationAgent,
@@ -10,6 +12,10 @@ from app.agents.test_generation.test_generation_agent import (
 from app.schemas.test_case import TestCaseBatch as CaseBatch
 from app.agents.semantic_verification.agent import (
     TestVerificationAgent as VerificationAgent,
+)
+from app.agents.code_understanding.client import (
+    ResilientStructuredOutputClient,
+    TruncatedStructuredResponseError,
 )
 
 
@@ -54,7 +60,7 @@ def test_prompt_builder_loads_packaged_template() -> None:
     assert "Example" in prompt
 
 
-def test_generation_uses_json_object_and_normalizes_classification() -> None:
+def test_generation_uses_json_object_and_preserves_valid_classification() -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch.model_validate(
         {"test_cases": [_case()]}
@@ -187,6 +193,168 @@ def test_generation_maps_stage_three_traceability_consumed_by_stage_five() -> No
     assert checks["file_exists"] == "Verified"
     assert checks["symbol_exists"] == "Verified"
     assert checks["endpoint_exists"] == "Verified"
+
+
+def test_generation_runs_completion_pass_for_uncovered_branch() -> None:
+    positive = _case(
+        title="Valid balance below 1000",
+        description="calculate_interest balance below 1000",
+        category="positive",
+    )
+    boundary = _case(
+        id="TC-2",
+        title="Boundary balance below 1000",
+        description="calculate_interest balance below 1000 boundary",
+        category="boundary",
+        steps=["Submit a balance of 999"],
+        expected_results=["The below 1000 tier is used"],
+    )
+    provider = Mock()
+    provider.generate_structured.side_effect = [
+        CaseBatch.model_validate({"test_cases": [positive]}),
+        CaseBatch.model_validate({"test_cases": [boundary]}),
+    ]
+    stage3 = {
+        "test_targets": [{
+            "symbol": "calculate_interest", "file": "utils.py",
+            "behavior": "Calculate tiered interest", "branches": ["balance below 1000"],
+        }]
+    }
+
+    result = GenerationAgent(client=provider).generate(stage3)
+
+    assert provider.generate_structured.call_count == 2
+    assert result["coverage_summary"]["function_coverage"] == 100
+    assert result["coverage_summary"]["branch_coverage"] == 100
+    assert result["total_after_deduplication"] == 2
+
+
+def test_large_target_set_is_preemptively_split_into_batches() -> None:
+    targets = [
+        {"symbol": f"function_{index}", "file": "large_module.py", "behavior": f"Behavior {index}"}
+        for index in range(10)
+    ]
+    provider = Mock()
+    provider.generate_structured.side_effect = [
+        CaseBatch.model_validate({
+            "test_cases": [
+                _case(
+                    id=f"TC-{index}", title=f"Call function_{index}",
+                    description=f"Exercise function_{index}",
+                    steps=[f"Invoke function_{index}"],
+                    traceability={"symbol": f"function_{index}", "symbols": [f"function_{index}"]},
+                )
+                for index in indices
+            ]
+        })
+        for indices in (range(4), range(4, 8), range(8, 10))
+    ]
+
+    result = GenerationAgent(
+        client=provider, max_batch_functions=4,
+        estimated_tokens_per_case=650, safe_output_tokens=12_000,
+    ).generate({"test_targets": targets})
+
+    assert provider.generate_structured.call_count == 3
+    assert result["coverage_summary"]["function_coverage"] == 100
+    assert result["total_after_deduplication"] == 10
+    prompts = [call.kwargs["user_prompt"] for call in provider.generate_structured.call_args_list]
+    assert all(prompt.count('"symbol": "function_') <= 4 for prompt in prompts)
+
+
+def test_completion_budget_scales_with_estimated_batch_size() -> None:
+    agent = GenerationAgent(client=Mock(), estimated_tokens_per_case=650, safe_output_tokens=12_000)
+
+    assert agent._completion_budget(2) == 1_560
+    assert agent._completion_budget(14) == 10_920
+    assert agent._completion_budget(90) == 12_000
+
+
+def test_truncated_batch_is_retried_as_smaller_scopes() -> None:
+    targets = [
+        {"symbol": "first", "file": "module.py", "behavior": "First"},
+        {"symbol": "second", "file": "module.py", "behavior": "Second"},
+    ]
+    provider = Mock()
+    provider.generate_structured.side_effect = [
+        TruncatedStructuredResponseError("response truncated due to token limit"),
+        CaseBatch.model_validate({"test_cases": [_case(title="Call first", description="first", steps=["Invoke first"], traceability={"symbol": "first", "symbols": ["first"]})]}),
+        CaseBatch.model_validate({"test_cases": [_case(id="TC-2", title="Call second", description="second", steps=["Invoke second"], traceability={"symbol": "second", "symbols": ["second"]})]}),
+    ]
+
+    result = GenerationAgent(client=provider, max_batch_functions=4).generate(
+        {"test_targets": targets}
+    )
+
+    assert provider.generate_structured.call_count == 3
+    assert result["coverage_summary"]["function_coverage"] == 100
+
+
+def test_non_converging_completion_returns_partial_result() -> None:
+    target = {
+        "symbol": "calculate_interest", "file": "utils.py",
+        "behavior": "Calculate interest", "branches": ["balance exactly 5000"],
+    }
+    provider = Mock()
+    provider.generate_structured.side_effect = [
+        CaseBatch.model_validate({"test_cases": [
+            _case(title="Calculate interest", description="calculate_interest", traceability={"symbol": "calculate_interest"})
+        ]}),
+        CaseBatch.model_validate({"test_cases": [
+            _case(id="TC-2", title="Unrelated tier", description="calculate_interest other tier", steps=["Use another tier"], traceability={"symbol": "calculate_interest"})
+        ]}),
+        CaseBatch.model_validate({"test_cases": [
+            _case(id="TC-3", title="Still unrelated", description="calculate_interest default", steps=["Use default"], traceability={"symbol": "calculate_interest"})
+        ]}),
+    ]
+
+    result = GenerationAgent(client=provider).generate({"test_targets": [target]})
+
+    assert provider.generate_structured.call_count == 3
+    assert result["generation_status"] == "partial_coverage_incomplete"
+    assert result["generated_test_cases"]
+    assert len(result["uncovered_requirements"]) == 2
+
+
+def test_single_target_truncation_returns_partial_result() -> None:
+    provider = Mock()
+    provider.generate_structured.side_effect = TruncatedStructuredResponseError(
+        "response truncated due to token limit"
+    )
+    target = {
+        "symbol": "tiny_function", "file": "tiny.py", "behavior": "Return a value"
+    }
+
+    result = GenerationAgent(client=provider).generate({"test_targets": [target]})
+
+    assert provider.generate_structured.call_count == 1
+    assert result["generation_status"] == "partial_coverage_incomplete"
+    assert result["generated_test_cases"] == []
+    assert result["uncovered_requirements"][0]["symbol"] == "tiny_function"
+
+
+def test_all_providers_rate_limited_returns_partial_result() -> None:
+    request = httpx.Request("POST", "https://provider")
+    error = RateLimitError(
+        "rate limited",
+        response=httpx.Response(429, request=request),
+        body={"error": {"type": "rate_limit_exceeded"}},
+    )
+    primary, fallback = Mock(), Mock()
+    primary.generate_structured.side_effect = error
+    fallback.generate_structured.side_effect = error
+    client = ResilientStructuredOutputClient(
+        primary, fallback, max_attempts=1, sleep=Mock()
+    )
+    target = {"symbol": "tiny_function", "file": "tiny.py", "behavior": "Return"}
+
+    result = GenerationAgent(client=client).generate({"test_targets": [target]})
+
+    assert result["generation_status"] == "partial_coverage_incomplete"
+    assert result["generation_reason"] == "all_providers_rate_limited"
+    assert result["generated_test_cases"] == []
+    primary.generate_structured.assert_called_once()
+    fallback.generate_structured.assert_called_once()
 
 
 def test_generation_requests_only_detected_application_lifecycle_tests() -> None:

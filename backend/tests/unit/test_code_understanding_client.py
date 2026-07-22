@@ -7,6 +7,9 @@ from app.agents.code_understanding.agent import CodeUnderstandingResult
 from app.agents.code_understanding.client import (
     GroqStructuredOutputClient,
     MalformedStructuredResponseError,
+    ReasoningUsageProfile,
+    RollingTokenBudget,
+    TruncatedStructuredResponseError,
 )
 from app.core.config import settings
 from app.core.config import (
@@ -72,6 +75,181 @@ def test_structured_output_client_rejects_invalid_json() -> None:
             user_prompt="user",
             response_model=CodeUnderstandingResult,
         )
+
+
+def test_structured_output_client_reports_token_truncation(caplog) -> None:
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content='{"project_summary":"cut'), finish_reason="length")],
+        usage=Mock(completion_tokens=4096),
+        id="truncated-response",
+    )
+    client = GroqStructuredOutputClient(
+        sdk_client, "gpt-oss-120b", max_completion_tokens=16_384
+    )
+
+    with pytest.raises(TruncatedStructuredResponseError, match="truncated"):
+        client.generate_structured(
+            system_prompt="system", user_prompt="user",
+            response_model=CodeUnderstandingResult,
+        )
+
+    assert "response truncated due to token limit" in caplog.text
+
+
+def test_small_batch_budget_is_capped_below_provider_tpm() -> None:
+    parsed = CodeUnderstandingResult(project_summary="Example", architecture="Layered")
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()), finish_reason="stop")]
+    )
+    client = GroqStructuredOutputClient(
+        sdk_client,
+        "openai/gpt-oss-20b",
+        max_completion_tokens=16_384,
+        model_max_output_tokens=65_536,
+        tokens_per_minute=8_000,
+        token_reserve=256,
+    )
+
+    client.generate_structured(
+        system_prompt="system", user_prompt="two-function batch",
+        response_model=CodeUnderstandingResult,
+        max_completion_tokens=10_920,
+    )
+
+    requested = sdk_client.chat.completions.create.call_args.kwargs["max_completion_tokens"]
+    assert 512 <= requested < 8_000
+
+
+def test_rolling_window_exhaustion_routes_to_fallback_without_live_request() -> None:
+    now = [0.0]
+    budget = RollingTokenBudget(8_000, clock=lambda: now[0])
+    parsed = CodeUnderstandingResult(project_summary="Example", architecture="Layered")
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()), finish_reason="stop")],
+        usage=Mock(prompt_tokens=2_500, completion_tokens=5_000),
+    )
+    primary = GroqStructuredOutputClient(
+        sdk_client, "openai/gpt-oss-20b", max_completion_tokens=7_000,
+        model_max_output_tokens=65_536, tokens_per_minute=8_000,
+        token_reserve=0, rolling_token_budget=budget,
+    )
+    primary.generate_structured(
+        system_prompt="system", user_prompt="first request",
+        response_model=CodeUnderstandingResult, max_completion_tokens=5_000,
+    )
+    fallback = Mock()
+    fallback.generate_structured.return_value = parsed
+    from app.agents.code_understanding.client import ResilientStructuredOutputClient
+    resilient = ResilientStructuredOutputClient(primary, fallback, max_attempts=1)
+
+    result = resilient.generate_structured(
+        system_prompt="system", user_prompt="next request",
+        response_model=CodeUnderstandingResult, max_completion_tokens=1_024,
+    )
+
+    assert result == parsed
+    assert sdk_client.chat.completions.create.call_count == 1
+    fallback.generate_structured.assert_called_once()
+
+
+def test_reasoning_model_budget_includes_overhead_and_uses_low_effort() -> None:
+    parsed = CodeUnderstandingResult(project_summary="Example", architecture="Layered")
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()), finish_reason="stop")],
+        usage=Mock(
+            prompt_tokens=100,
+            completion_tokens=1_200,
+            completion_tokens_details=Mock(reasoning_tokens=999),
+        ),
+    )
+    client = GroqStructuredOutputClient(
+        sdk_client, "gpt-oss-120b", max_completion_tokens=16_384
+    )
+
+    client.generate_structured(
+        system_prompt="system", user_prompt="single test",
+        response_model=CodeUnderstandingResult, max_completion_tokens=1_024,
+    )
+
+    request = sdk_client.chat.completions.create.call_args.kwargs
+    assert request["max_completion_tokens"] == 4_096
+    assert request["reasoning_effort"] == "low"
+    assert client._reasoning_usage_profile.average == 999
+
+
+def test_measured_reasoning_overhead_uses_proportionate_budget() -> None:
+    parsed = CodeUnderstandingResult(project_summary="Example", architecture="Layered")
+    profile = ReasoningUsageProfile()
+    profile.observe(130)
+    profile.observe(131)
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()), finish_reason="stop")],
+        usage=Mock(prompt_tokens=100, completion_tokens=323),
+    )
+    client = GroqStructuredOutputClient(
+        sdk_client, "gpt-oss-120b", max_completion_tokens=16_384,
+        reasoning_usage_profile=profile,
+    )
+
+    client.generate_structured(
+        system_prompt="system", user_prompt="batch",
+        response_model=CodeUnderstandingResult, max_completion_tokens=6_240,
+    )
+
+    requested = sdk_client.chat.completions.create.call_args.kwargs[
+        "max_completion_tokens"
+    ]
+    assert requested == 6_725
+    assert requested < 16_384
+
+
+def test_rpm_exhaustion_routes_to_fallback_with_tokens_available() -> None:
+    budget = RollingTokenBudget(100_000, request_limit=1, clock=lambda: 0.0)
+    parsed = CodeUnderstandingResult(project_summary="Example", architecture="Layered")
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()), finish_reason="stop")],
+        usage=Mock(prompt_tokens=100, completion_tokens=100),
+    )
+    primary = GroqStructuredOutputClient(
+        sdk_client, "configured-model", max_completion_tokens=2_000,
+        tokens_per_minute=100_000, requests_per_minute=1,
+        rolling_token_budget=budget,
+    )
+    primary.generate_structured(
+        system_prompt="system", user_prompt="first",
+        response_model=CodeUnderstandingResult, max_completion_tokens=1_024,
+    )
+    fallback = Mock()
+    fallback.generate_structured.return_value = parsed
+    from app.agents.code_understanding.client import ResilientStructuredOutputClient
+    resilient = ResilientStructuredOutputClient(primary, fallback, max_attempts=1)
+
+    result = resilient.generate_structured(
+        system_prompt="system", user_prompt="second",
+        response_model=CodeUnderstandingResult, max_completion_tokens=1_024,
+    )
+
+    assert result == parsed
+    assert budget.used() == 200
+    assert sdk_client.chat.completions.create.call_count == 1
+    fallback.generate_structured.assert_called_once()
+
+
+def test_generation_provider_uses_configured_token_limits(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "groq_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(settings, "groq_tokens_per_minute", 8_000)
+    monkeypatch.setattr(settings, "groq_model_max_output_tokens", 65_536)
+
+    provider = get_code_understanding_agent()._client._primary
+
+    assert provider._tokens_per_minute == 8_000
+    assert provider._model_max_output_tokens == 65_536
 
 
 def test_structured_output_client_rejects_missing_choice() -> None:

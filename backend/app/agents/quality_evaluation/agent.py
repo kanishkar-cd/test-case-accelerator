@@ -18,6 +18,7 @@ from app.schemas.test_quality import (
     RegenerationPlan,
 )
 from app.schemas.test_verification import TestVerificationResult, VerificationStatus
+from app.agents.test_generation.coverage_analyzer import CoverageAnalyzer
 
 
 class TestQualityEvaluationError(RuntimeError):
@@ -53,7 +54,8 @@ class TestQualityEvaluationAgent:
                     system_prompt=(
                         "Evaluate this test suite for coverage, correctness, traceability, "
                         "completeness, boundary coverage, negative testing, security, "
-                        "performance, maintainability, and duplicate quality. "
+                        "maintainability, and duplicate quality. Performance is outside "
+                        "this static pipeline and must not be scored or recommended. "
                         "Return actionable structured feedback and identify only cases that "
                         "need improvement or replacement."
                     ),
@@ -72,16 +74,34 @@ class TestQualityEvaluationAgent:
                 evaluation = QualityEvaluation.model_validate(response)
             except Exception:
                 evaluation = baseline
+        dimensions = evaluation.dimension_scores.model_copy(update={
+            "coverage": baseline.dimension_scores.coverage,
+            "correctness": baseline.dimension_scores.correctness,
+            "completeness": baseline.dimension_scores.completeness,
+            "performance": 0.0,
+        })
+        overall_score = self._overall_score(dimensions)
         normalized = evaluation.model_copy(
             update={
-                "threshold_met": evaluation.overall_score >= threshold,
+                "overall_score": overall_score,
+                "dimension_scores": dimensions,
+                "feedback": baseline.feedback,
+                "recommendations": [
+                    item for item in baseline.recommendations
+                    if "performance" not in item.casefold()
+                ],
+                "threshold_met": (
+                    overall_score >= threshold
+                    and dimensions.coverage >= threshold
+                    and dimensions.completeness >= threshold
+                ),
                 "iteration": iteration,
             }
         )
         return normalized.model_copy(
             update={
                 "regeneration_plan": self._build_regeneration_plan(
-                    cases, verified, normalized.overall_score, threshold
+                    cases, verified, stage3_payload, normalized.overall_score, threshold
                 )
             }
         )
@@ -90,6 +110,7 @@ class TestQualityEvaluationAgent:
     def _build_regeneration_plan(
         cases: list[TestCase],
         verification: TestVerificationResult,
+        stage3_payload: dict[str, Any],
         score: float,
         threshold: float,
     ) -> RegenerationPlan:
@@ -103,8 +124,9 @@ class TestQualityEvaluationAgent:
             for item in verification.results
             if item.status == VerificationStatus.FAILED
         ]
+        valid_categories = tuple(Category)
         present = {case.category.value for case in cases}
-        missing = [item.value for item in Category if item.value not in present]
+        missing = [item.value for item in valid_categories if item.value not in present]
         actions = [
             RegenerationAction(
                 action=RegenerationActionType.ADD, category=category
@@ -117,6 +139,16 @@ class TestQualityEvaluationAgent:
             )
             for case_id in [*weak, *failed]
         )
+        coverage_gaps = CoverageAnalyzer().completion_gaps(cases, stage3_payload)
+        actions.extend(
+            RegenerationAction(
+                action=RegenerationActionType.ADD,
+                category=gap["category"],
+                target_symbol=gap["symbol"],
+                coverage_requirement=gap["requirement"],
+            )
+            for gap in coverage_gaps
+        )
         rationale = []
         if missing:
             rationale.append("Add tests for uncovered categories")
@@ -124,6 +156,8 @@ class TestQualityEvaluationAgent:
             rationale.append("Update partially verified test cases")
         if failed:
             rationale.append("Replace failed test cases")
+        if coverage_gaps:
+            rationale.append("Add tests for uncovered functions and branches")
         return RegenerationPlan(
             current_score=score,
             threshold=threshold,
@@ -156,13 +190,9 @@ class TestQualityEvaluationAgent:
         traceability = self._percentage(
             sum(bool(case.traceability) for case in cases), total
         )
-        completeness = self._percentage(
-            sum(
-                bool(case.steps and any(item.strip() for item in case.expected_results))
-                for case in cases
-            ),
-            total,
-        )
+        coverage_analyzer = CoverageAnalyzer()
+        coverage_summary = coverage_analyzer.analyze(cases, stage3)
+        completeness = coverage_summary["completeness"]
         keys = {
             (" ".join(case.title.casefold().split()), tuple(case.steps))
             for case in cases
@@ -173,7 +203,7 @@ class TestQualityEvaluationAgent:
             total,
         )
         category_coverage = self._percentage(
-            len({case.category for case in cases}), len(Category)
+            len({case.category for case in cases}), len(tuple(Category))
         )
         category_scores = {
             category: 100.0 if any(case.category == category for case in cases) else 0.0
@@ -181,18 +211,9 @@ class TestQualityEvaluationAgent:
                 Category.BOUNDARY,
                 Category.NEGATIVE,
                 Category.SECURITY,
-                Category.PERFORMANCE,
             )
         }
-        targets = len(stage3.get("test_targets", [])) or total
-        covered_targets = len(
-            {
-                (case.traceability or {}).get("symbol")
-                for case in cases
-                if (case.traceability or {}).get("symbol")
-            }
-        )
-        coverage = min(100.0, self._percentage(covered_targets or total, targets))
+        coverage = coverage_summary["target_coverage"]
         dimensions = QualityDimensionScores(
             coverage=coverage,
             correctness=correctness,
@@ -204,7 +225,7 @@ class TestQualityEvaluationAgent:
             boundary_coverage=category_scores[Category.BOUNDARY],
             negative_testing=category_scores[Category.NEGATIVE],
             security=category_scores[Category.SECURITY],
-            performance=category_scores[Category.PERFORMANCE],
+            performance=0.0,
             duplicate_quality=duplicates,
         )
         requested_scores = {
@@ -215,7 +236,6 @@ class TestQualityEvaluationAgent:
             "boundary_coverage": dimensions.boundary_coverage,
             "negative_testing": dimensions.negative_testing,
             "security": dimensions.security,
-            "performance": dimensions.performance,
             "maintainability": dimensions.maintainability,
             "duplicate_quality": dimensions.duplicate_quality,
         }
@@ -237,7 +257,7 @@ class TestQualityEvaluationAgent:
         weak = [name for name, score in requested_scores.items() if score < 90]
         recommendations = [f"Improve {name.replace('_', ' ')}" for name in weak]
         return QualityEvaluation(
-            overall_score=overall,
+            overall_score=min(overall, coverage, completeness),
             dimension_scores=dimensions,
             recommendations=recommendations,
             feedback=QualityFeedback(
@@ -254,3 +274,17 @@ class TestQualityEvaluationAgent:
     @staticmethod
     def _percentage(value: float, total: int) -> float:
         return round((value / total) * 100, 2) if total else 0.0
+
+    @staticmethod
+    def _overall_score(dimensions: QualityDimensionScores) -> float:
+        scores = [
+            dimensions.coverage, dimensions.correctness, dimensions.traceability,
+            dimensions.completeness, dimensions.boundary_coverage,
+            dimensions.negative_testing, dimensions.security,
+            dimensions.maintainability, dimensions.duplicate_quality,
+        ]
+        return min(
+            round(sum(scores) / len(scores), 2),
+            dimensions.coverage,
+            dimensions.completeness,
+        )

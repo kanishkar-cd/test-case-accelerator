@@ -2,12 +2,14 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from openai import APIConnectionError, BadRequestError
+from openai import APIConnectionError, BadRequestError, RateLimitError
 
 from app.agents.code_understanding.agent import CodeUnderstandingResult
 from app.agents.code_understanding.client import (
+    AllProvidersExhaustedError,
     MalformedStructuredResponseError,
     ResilientStructuredOutputClient,
+    ProviderCooldownRegistry,
 )
 
 
@@ -71,7 +73,7 @@ def test_groq_retries_then_cerebras_succeeds_with_identical_request() -> None:
     )
 
 
-def test_both_providers_failing_surfaces_fallback_error() -> None:
+def test_both_providers_failing_reports_provider_exhaustion() -> None:
     groq, cerebras = Mock(), Mock()
     groq.generate_structured.side_effect = _connection_error()
     cerebras.generate_structured.side_effect = _connection_error()
@@ -79,29 +81,72 @@ def test_both_providers_failing_surfaces_fallback_error() -> None:
         groq, cerebras, max_attempts=2, sleep=Mock()
     )
 
-    with pytest.raises(APIConnectionError):
+    with pytest.raises(AllProvidersExhaustedError) as captured:
         _call(client)
+    assert captured.value.reason == "all_providers_unavailable"
 
 
-def test_http_400_does_not_retry_or_fall_back() -> None:
+def test_http_400_falls_back_without_retry() -> None:
     groq, cerebras = Mock(), Mock()
     groq.generate_structured.side_effect = _bad_request()
+    cerebras.generate_structured.return_value = _result()
     client = ResilientStructuredOutputClient(groq, cerebras, sleep=Mock())
 
-    with pytest.raises(BadRequestError):
-        _call(client)
+    assert _call(client) == _result()
     groq.generate_structured.assert_called_once()
-    cerebras.generate_structured.assert_not_called()
+    cerebras.generate_structured.assert_called_once()
 
 
-def test_schema_validation_failure_does_not_retry_or_fall_back() -> None:
+def test_schema_validation_failure_falls_back() -> None:
     groq, cerebras = Mock(), Mock()
     groq.generate_structured.side_effect = MalformedStructuredResponseError(
         "invalid structured result"
     )
+    cerebras.generate_structured.return_value = _result()
     client = ResilientStructuredOutputClient(groq, cerebras, sleep=Mock())
 
-    with pytest.raises(MalformedStructuredResponseError):
-        _call(client)
+    assert _call(client) == _result()
     groq.generate_structured.assert_called_once()
-    cerebras.generate_structured.assert_not_called()
+    cerebras.generate_structured.assert_called_once()
+
+
+def test_payload_rate_limit_failure_falls_back_to_cerebras() -> None:
+    groq, cerebras = Mock(), Mock()
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1")
+    groq.generate_structured.side_effect = BadRequestError(
+        "rate_limit_exceeded",
+        response=httpx.Response(413, request=request),
+        body={"error": {"type": "tokens_per_minute", "limit": 8000}},
+    )
+    cerebras.generate_structured.return_value = _result()
+    client = ResilientStructuredOutputClient(groq, cerebras, sleep=Mock())
+
+    assert _call(client) == _result()
+    assert groq.generate_structured.call_count == 3
+    cerebras.generate_structured.assert_called_once()
+
+
+def test_repeated_429_honors_retry_after_before_failover() -> None:
+    now = [0.0]
+    delays = []
+    def sleep(delay: float) -> None:
+        delays.append(delay)
+        now[0] += delay
+    request = httpx.Request("POST", "https://provider")
+    rate_limit = RateLimitError(
+        "rate limited",
+        response=httpx.Response(429, request=request, headers={"Retry-After": "3"}),
+        body={"error": {"type": "rate_limit_exceeded"}},
+    )
+    primary, fallback = Mock(), Mock()
+    primary.generate_structured.side_effect = rate_limit
+    fallback.generate_structured.return_value = _result()
+    client = ResilientStructuredOutputClient(
+        primary, fallback, max_attempts=2, sleep=sleep,
+        cooldown_registry=ProviderCooldownRegistry(clock=lambda: now[0]),
+    )
+
+    assert _call(client) == _result()
+    assert primary.generate_structured.call_count == 2
+    fallback.generate_structured.assert_called_once()
+    assert delays == [3.0]

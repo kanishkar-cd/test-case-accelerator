@@ -3,8 +3,9 @@
 import uuid
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.enums import Category
 from app.schemas.test_case import TestCase, TestGenerationResult
 from app.schemas.test_verification import TestVerificationResult
 
@@ -21,6 +22,21 @@ class RegenerationAction(BaseModel):
     action: RegenerationActionType
     test_case_id: str | None = None
     category: str | None = None
+    target_symbol: str | None = None
+    coverage_requirement: str | None = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def valid_category(cls, value):
+        if value is None:
+            return value
+        mapping = {
+            "functional": "positive", "regression": "positive",
+            "edge_case": "boundary", "validation": "negative",
+            "integration": "exception/integration", "exception": "exception/integration",
+        }
+        normalized = mapping.get(str(value).casefold(), str(value).casefold())
+        return Category(normalized).value
 
 
 class RegenerationPlan(BaseModel):
@@ -33,6 +49,11 @@ class RegenerationPlan(BaseModel):
     failed_test_cases: list[str] = Field(default_factory=list)
     actions: list[RegenerationAction] = Field(default_factory=list)
     rationale: list[str] = Field(default_factory=list)
+
+    @field_validator("missing_categories", mode="before")
+    @classmethod
+    def valid_missing_categories(cls, values):
+        return [RegenerationAction.valid_category(value) for value in (values or [])]
 
 
 class QualityDimensionScores(BaseModel):
@@ -60,6 +81,11 @@ class QualityFeedback(BaseModel):
     replace_test_case_ids: list[str] = Field(default_factory=list)
     missing_categories: list[str] = Field(default_factory=list)
     instructions: list[str] = Field(default_factory=list)
+
+    @field_validator("missing_categories", mode="before")
+    @classmethod
+    def valid_missing_categories(cls, values):
+        return [RegenerationAction.valid_category(value) for value in (values or [])]
 
 
 class QualityEvaluation(BaseModel):
@@ -126,3 +152,10 @@ class QualityLoopResult(BaseModel):
     final_score: float = Field(ge=0, le=100)
     regeneration_plans: list[RegenerationPlan]
     optimized_test_suite: list[TestCase]
+    processing_status: str = "completed"
+    resume_point: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    final_exit_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

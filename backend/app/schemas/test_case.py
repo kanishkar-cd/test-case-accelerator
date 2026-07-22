@@ -78,3 +78,8 @@ class TestGenerationResult(BaseModel):
     coverage_summary: dict[str, float]
     total_generated: int = Field(ge=0)
     total_after_deduplication: int = Field(ge=0)
+    generation_status: str = "complete"
+    generation_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    uncovered_requirements: list[dict[str, str]] = Field(default_factory=list)

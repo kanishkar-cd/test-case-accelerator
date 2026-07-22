@@ -67,11 +67,41 @@ def test_rule_verification_confirms_endpoint_file_symbol_and_models() -> None:
     result = VerificationAgent().verify([_case()], _stage3(), _sources())
 
     verification = result["results"][0]
-    assert verification["status"] == "Verified"
-    assert verification["confidence"] == 0.97
-    assert verification["verification_path"] == "Rule-Based"
+    assert verification["status"] == "Partial"
+    assert verification["confidence"] < 0.8
+    assert verification["verification_path"] == "Rule+LLM"
     assert verification["evidence"][0]["file"] == "app/api/projects.py"
     assert any(item["line"] == 2 for item in verification["evidence"])
+
+
+def test_rule_verification_rejects_real_symbol_cited_from_wrong_file() -> None:
+    case = _case(
+        title="Validate Minimal Email Format",
+        traceability={"file": "utils.py", "symbol": "validate_email", "line": 3},
+    )
+    sources = [
+        {
+            "path": "utils.py",
+            # Deliberately stale discovery metadata: AST must be authoritative.
+            "functions": ["validate_email", "generate_account_number", "calculate_interest"],
+            "classes": [],
+            "content": "def generate_account_number():\n    return '1'\n\ndef calculate_interest():\n    return 0\n",
+        },
+        {
+            "path": "validator.py",
+            "functions": ["validate_email"],
+            "classes": [],
+            "content": "def validate_email(value):\n    return '@' in value\n",
+        },
+    ]
+
+    result = VerificationAgent().verify([case], {"api_endpoints": []}, sources)
+
+    verification = result["results"][0]
+    assert verification["status"] == "Failed"
+    finding = next(item for item in verification["findings"] if item["check"] == "symbol_exists")
+    assert finding["status"] == "Failed"
+    assert not any(item["symbol"] == "validate_email" for item in finding["evidence"])
 
 
 def test_rule_verification_allows_one_outcome_for_multiple_actions() -> None:
@@ -316,8 +346,8 @@ def test_summary_counts_each_status_and_total_verified() -> None:
         cases, _stage3(), _sources()
     )
 
-    assert result["summary"] == {"verified": 1, "partial": 1, "failed": 1}
-    assert result["total_verified"] == 1
+    assert result["summary"] == {"verified": 0, "partial": 2, "failed": 1}
+    assert result["total_verified"] == 0
 
 
 def test_merge_consolidates_each_check_with_deterministic_precedence() -> None:

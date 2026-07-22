@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import uuid
 from typing import Protocol
 
@@ -61,7 +62,7 @@ class ApiEndpointDescription(BaseModel):
 
     method: str
     route: str
-    handler: str
+    handler: str | None = None
     file: str
     request_type: str | None = None
     response_type: str | None = None
@@ -105,6 +106,10 @@ class TestTargetDescription(BaseModel):
     behavior: str
     dependencies: list[str] = Field(default_factory=list)
     edge_cases: list[str] = Field(default_factory=list)
+    branches: list[str] = Field(
+        default_factory=list,
+        description="Conditional outcomes that require independent test coverage",
+    )
 
 
 class AmbiguityDescription(BaseModel):
@@ -193,4 +198,95 @@ class CodeUnderstandingAgent:
             user_prompt=build_user_prompt(context.model_dump(mode="json")),
             response_model=CodeUnderstandingResult,
         )
-        return CodeUnderstandingResult.model_validate(response)
+        result = CodeUnderstandingResult.model_validate(response)
+        allowed = self._source_endpoints(context)
+        endpoints = [
+            endpoint
+            for endpoint in result.api_endpoints
+            if endpoint.handler is not None
+            and (
+                endpoint.method.upper(), endpoint.route, endpoint.handler, endpoint.file
+            ) in allowed
+        ]
+        return result.model_copy(update={
+            "api_endpoints": endpoints,
+            "test_targets": self._enrich_test_targets(result, context),
+        })
+
+    @staticmethod
+    def _enrich_test_targets(
+        result: CodeUnderstandingResult, context: CodeUnderstandingContext
+    ) -> list[TestTargetDescription]:
+        facts: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
+        for source in context.files:
+            if source.language.casefold() != "python" and not source.path.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(source.content)
+            except SyntaxError:
+                continue
+            for function in (
+                node for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ):
+                branches: list[str] = []
+                edge_cases: list[str] = []
+                for node in ast.walk(function):
+                    if isinstance(node, ast.If):
+                        condition = ast.unparse(node.test)
+                        branches.extend([condition, f"not ({condition})"])
+                        if (
+                            isinstance(node.test, ast.Compare)
+                            and len(node.test.ops) == 1
+                            and len(node.test.comparators) == 1
+                            and isinstance(node.test.left, ast.Name)
+                            and isinstance(node.test.comparators[0], ast.Constant)
+                            and isinstance(node.test.comparators[0].value, (int, float))
+                        ):
+                            name = node.test.left.id
+                            value = node.test.comparators[0].value
+                            branches.extend([
+                                f"{name} < {value}", f"{name} == {value}",
+                                f"{name} > {value}",
+                            ])
+                    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                        edge_cases.append(
+                            f"missing key access may raise KeyError: {ast.unparse(node)}"
+                        )
+                facts[(source.path, function.name)] = (
+                    list(dict.fromkeys(branches)), list(dict.fromkeys(edge_cases))
+                )
+        enriched = []
+        for target in result.test_targets:
+            branches, edges = facts.get((target.file, target.symbol), ([], []))
+            enriched.append(target.model_copy(update={
+                "branches": list(dict.fromkeys([*target.branches, *branches])),
+                "edge_cases": list(dict.fromkeys([*target.edge_cases, *edges])),
+            }))
+        return enriched
+
+    @staticmethod
+    def _source_endpoints(
+        context: CodeUnderstandingContext,
+    ) -> set[tuple[str, str, str, str]]:
+        result: set[tuple[str, str, str, str]] = set()
+        methods = {"get", "post", "put", "patch", "delete", "options", "head"}
+        for source in context.files:
+            if source.language.casefold() != "python" and not source.path.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(source.content)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for decorator in node.decorator_list:
+                    if not isinstance(decorator, ast.Call) or not decorator.args:
+                        continue
+                    function = decorator.func
+                    method = function.attr.casefold() if isinstance(function, ast.Attribute) else ""
+                    route = decorator.args[0]
+                    if method in methods and isinstance(route, ast.Constant) and isinstance(route.value, str):
+                        result.add((method.upper(), route.value, node.name, source.path))
+        return result

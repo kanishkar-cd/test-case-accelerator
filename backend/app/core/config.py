@@ -43,8 +43,15 @@ class Settings(BaseSettings):
     groq_model: str = Field(default="openai/gpt-oss-20b", min_length=1)
     cerebras_api_key: SecretStr | None = Field(default=None, repr=False)
     cerebras_model: str = Field(default="gpt-oss-120b", min_length=1)
-    primary_llm_provider: str = Field(default="groq", pattern="^groq$")
-    fallback_llm_provider: str = Field(default="cerebras", pattern="^cerebras$")
+    primary_llm_provider: str = Field(default="groq", pattern="^(groq|cerebras)$")
+    fallback_llm_provider: str = Field(default="cerebras", pattern="^(groq|cerebras)$")
+    groq_model_max_output_tokens: int = Field(default=65_536, gt=0)
+    groq_tokens_per_minute: int = Field(default=8_000, gt=0)
+    groq_requests_per_minute: int = Field(default=30, gt=0)
+    cerebras_model_max_output_tokens: int = Field(default=40_960, gt=0)
+    cerebras_tokens_per_minute: int = Field(default=60_000, gt=0)
+    cerebras_requests_per_minute: int = Field(default=30, gt=0)
+    llm_token_preflight_reserve: int = Field(default=256, ge=0)
     code_understanding_max_file_characters: int = Field(default=2_500, gt=0)
     code_understanding_max_total_characters: int = Field(default=10_000, gt=0)
     test_verification_max_provider_attempts: int = Field(default=3, ge=1, le=5)
@@ -53,6 +60,10 @@ class Settings(BaseSettings):
     test_verification_rule_confidence_threshold: float = Field(
         default=0.8, ge=0, le=1
     )
+    test_generation_max_completion_tokens: int = Field(default=16_384, ge=4_096, le=40_000)
+    test_generation_batch_max_functions: int = Field(default=4, ge=1, le=20)
+    test_generation_estimated_tokens_per_case: int = Field(default=650, ge=100)
+    test_generation_safe_output_tokens: int = Field(default=12_000, ge=1_000, le=32_000)
     test_quality_threshold: float = Field(default=80.0, ge=0, le=100)
     test_quality_max_iterations: int = Field(default=3, ge=1, le=10)
     test_quality_minimum_improvement_delta: float = Field(

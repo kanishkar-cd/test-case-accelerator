@@ -358,6 +358,8 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
         "coverage_summary": {},
         "total_generated": 0,
         "total_after_deduplication": 0,
+        "generation_status": "complete",
+        "uncovered_requirements": [],
     }
     verification = {
         "results": [],
@@ -408,6 +410,8 @@ def test_latest_artifact_endpoints_return_persisted_results(client) -> None:
         "coverage_summary": {},
         "total_generated": 0,
         "total_after_deduplication": 0,
+        "generation_status": "complete",
+        "uncovered_requirements": [],
     }
     verification = {
         "results": [],

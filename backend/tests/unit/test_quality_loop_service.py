@@ -161,7 +161,7 @@ def test_loop_stops_after_one_regeneration_when_no_actionable_work_remains(
     result = service.run({}, [], _generation(cases))
 
     assert result.iterations == 2
-    assert result.stopping_reason == "no_improvements"
+    assert result.stopping_reason == "no_further_gaps_identifiable"
     assert generator.generate.call_count == 1
     assert "previous_score=70.0" in caplog.text
     assert "current_score=88.00" in caplog.text
@@ -186,7 +186,7 @@ def test_loop_never_requests_same_missing_category_twice() -> None:
 
     result = service.run({}, [], _generation(cases))
 
-    assert result.stopping_reason == "no_improvements"
+    assert result.stopping_reason == "no_further_gaps_identifiable"
     assert generator.generate.call_count == 1
     plan = generator.generate.call_args.args[0]["regeneration_plan"]
     assert plan["missing_categories"] == ["security"]
@@ -211,3 +211,51 @@ def test_loop_uses_initial_verification_and_stops_when_no_replacements() -> None
     assert result.stopping_reason == "no_improvements"
     assert result.optimized_test_cases[0].id == "TC-1"
     verifier.verify.assert_not_called()
+
+
+def test_loop_resumes_from_persisted_verification_without_repeating_it() -> None:
+    cases = [_case("TC-1", "Verified case")]
+    generation = _generation(cases)
+    verification = _verification({"TC-1": "Verified"})
+    generator, verifier, evaluator = Mock(), Mock(), Mock()
+    evaluator.evaluate.return_value = _evaluation(95, 2)
+    checkpoints = []
+    service = QualityLoopService(generator, verifier, evaluator, threshold=90)
+
+    result = service.run(
+        {}, [], resume_state={
+            "generation": generation,
+            "verification": verification,
+            "next_iteration": 2,
+            "resume_point": "evaluation",
+        }, checkpoint=lambda phase, payload: checkpoints.append((phase, payload)),
+    )
+
+    assert result.stopping_reason == "threshold_met"
+    assert result.iterations == 2
+    verifier.verify.assert_not_called()
+    generator.generate.assert_not_called()
+    assert checkpoints[0][0] == "verification"
+
+
+def test_quality_loop_returns_partial_success_when_generation_providers_exhausted() -> None:
+    cases = [_case("TC-1", "Weak case")]
+    generator, verifier, evaluator = Mock(), Mock(), Mock()
+    generator.generate.return_value = {
+        **_generation([]),
+        "generation_status": "partial_coverage_incomplete",
+        "generation_reason": "all_providers_rate_limited",
+        "uncovered_requirements": [{"symbol": "target"}],
+    }
+    evaluator.evaluate.return_value = _evaluation(50, 1)
+    service = QualityLoopService(generator, verifier, evaluator, threshold=90)
+
+    result = service.run(
+        {}, [], _generation(cases),
+        initial_verification=_verification({"TC-1": "Partial"}),
+    )
+
+    assert result.processing_status == "partial_success"
+    assert result.stopping_reason == "provider_exhausted"
+    assert result.final_exit_reason == "provider_exhausted"
+    assert result.optimized_test_cases[0].id == "TC-1"

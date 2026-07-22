@@ -137,8 +137,24 @@ class CodeUnderstandingRepository:
                 "quality_optimization": optimization,
             }
         )
+        if optimization.get("processing_status") != "partial_success":
+            result.pop("quality_checkpoint", None)
         run.result = result
         self._commit_and_refresh(run, method="save_quality_optimization")
+        return run
+
+    def save_quality_checkpoint(
+        self, run: CodeUnderstandingRun, checkpoint: dict[str, Any]
+    ) -> CodeUnderstandingRun:
+        """Persist resumable Stage 6 progress without discarding completed stages."""
+        result = dict(run.result or {})
+        result["quality_checkpoint"] = checkpoint
+        if checkpoint.get("generation") is not None:
+            result["test_generation"] = checkpoint["generation"]
+        if checkpoint.get("verification") is not None:
+            result["test_verification"] = checkpoint["verification"]
+        run.result = result
+        self._commit_and_refresh(run, method="save_quality_checkpoint")
         return run
 
     def save_test_generation(

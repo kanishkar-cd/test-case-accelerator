@@ -2,10 +2,15 @@
 
 import json
 import logging
+import re
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
+from app.agents.code_understanding.client import (
+    AllProvidersExhaustedError,
+    TruncatedStructuredResponseError,
+)
 from ...schemas.enums import Category
 from ...schemas.test_case import TestCase, TestCaseBatch
 from .category_engine import CategoryEngine
@@ -50,9 +55,22 @@ class TestGenerationError(RuntimeError):
     """Raised when Stage 4 cannot produce a valid result."""
 
 
+class TestGenerationTruncatedError(TestGenerationError):
+    """Raised when a generation batch exceeds the provider output limit."""
+
+
+class TestGenerationProviderExhaustedError(TestGenerationError):
+    """Raised when every configured generation provider is unavailable."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class StructuredTestGenerationClient(Protocol):
     def generate_structured(
-        self, *, system_prompt: str, user_prompt: str, response_model: type[BaseModel]
+        self, *, system_prompt: str, user_prompt: str, response_model: type[BaseModel],
+        max_completion_tokens: int | None = None,
     ) -> BaseModel: ...
 
 
@@ -71,6 +89,9 @@ class TestGenerationAgent:
         coverage_analyzer: CoverageAnalyzer | None = None,
         traceability_mapper: TraceabilityMapper | None = None,
         lifecycle_detector: LifecycleDetector | None = None,
+        max_batch_functions: int = 4,
+        estimated_tokens_per_case: int = 650,
+        safe_output_tokens: int = 12_000,
     ) -> None:
         self.model_name = model_name  # Retained for source compatibility.
         self._client = client
@@ -81,27 +102,39 @@ class TestGenerationAgent:
         self._coverage_analyzer = coverage_analyzer or CoverageAnalyzer()
         self._traceability_mapper = traceability_mapper or TraceabilityMapper()
         self._lifecycle_detector = lifecycle_detector or LifecycleDetector()
+        self._max_batch_functions = max_batch_functions
+        self._estimated_tokens_per_case = estimated_tokens_per_case
+        self._safe_output_tokens = safe_output_tokens
 
-    def _call_llm(self, prompt: str) -> str:
+    def _call_llm(self, prompt: str, estimated_cases: int = 1) -> str:
         if self._client is None:
             raise TestGenerationError("A test-generation client is required")
         try:
             logger.info(
                 "Invoking structured test generation prompt_length=%d "
-                "response_model=%s",
+                "response_model=%s estimated_cases=%d requested_completion_tokens=%d",
                 len(prompt),
                 TEST_GENERATION_RESPONSE_MODEL.__name__,
+                estimated_cases,
+                self._completion_budget(estimated_cases),
             )
             response = self._client.generate_structured(
                 system_prompt=TEST_GENERATION_SYSTEM_PROMPT,
                 user_prompt=prompt,
                 response_model=TEST_GENERATION_RESPONSE_MODEL,
+                max_completion_tokens=self._completion_budget(estimated_cases),
             )
             return TEST_GENERATION_RESPONSE_MODEL.model_validate(
                 response
             ).model_dump_json()
         except TestGenerationError:
             raise
+        except TruncatedStructuredResponseError as error:
+            raise TestGenerationTruncatedError(
+                "Test-generation response truncated due to token limit"
+            ) from error
+        except AllProvidersExhaustedError as error:
+            raise TestGenerationProviderExhaustedError(error.reason) from error
         except Exception as error:
             logger.exception("Test-generation provider failed")
             raise TestGenerationError("Test-generation provider failed") from error
@@ -115,7 +148,180 @@ class TestGenerationAgent:
         except (json.JSONDecodeError, TypeError, ValidationError) as error:
             raise TestGenerationError("Invalid test-generation JSON") from error
 
+    def _completion_budget(self, estimated_cases: int) -> int:
+        return max(
+            1_024,
+            min(
+                self._safe_output_tokens,
+                int(estimated_cases * self._estimated_tokens_per_case * 1.2),
+            ),
+        )
+
     def generate(
+        self, stage3_payload: dict[str, Any], categories: list[str] | None = None
+    ) -> dict[str, Any]:
+        if "regeneration_plan" in stage3_payload:
+            return self._generate_single(stage3_payload, categories)
+        batches = self._generation_batches(stage3_payload)
+        if len(batches) == 1:
+            return self._generate_scope_with_split(batches[0], categories)
+
+        generated_cases: list[TestCase] = []
+        total_generated = 0
+        generation_reason: str | None = None
+        for index, batch in enumerate(batches, start=1):
+            logger.info(
+                "Test generation batch=%d/%d targets=%d estimated_cases=%d",
+                index, len(batches), len(batch.get("test_targets", [])),
+                self._estimated_case_count(batch.get("test_targets", [])),
+            )
+            result = self._generate_scope_with_split(batch, categories)
+            generation_reason = generation_reason or result.get("generation_reason")
+            total_generated += result["total_generated"]
+            for item in result["generated_test_cases"]:
+                case = TestCase.model_validate(item)
+                if any(existing.id == case.id for existing in generated_cases):
+                    case = case.model_copy(update={"id": f"B{index}-{case.id}"})
+                generated_cases.append(case)
+
+        traced = self._post_process(generated_cases, stage3_payload)
+        remaining = self._coverage_analyzer.completion_gaps(traced, stage3_payload)
+        return {
+            "generated_test_cases": [case.model_dump(mode="json") for case in traced],
+            "coverage_summary": self._coverage_analyzer.analyze(traced, stage3_payload),
+            "total_generated": total_generated,
+            "total_after_deduplication": len(traced),
+            "generation_status": (
+                "partial_coverage_incomplete" if remaining else "complete"
+            ),
+            "generation_reason": generation_reason,
+            "uncovered_requirements": remaining,
+        }
+
+    def _generate_scope_with_split(
+        self, stage3_payload: dict[str, Any], categories: list[str] | None
+    ) -> dict[str, Any]:
+        try:
+            return self._generate_single(stage3_payload, categories)
+        except TestGenerationProviderExhaustedError as error:
+            logger.warning(
+                "Test-generation providers exhausted; returning partial result "
+                "reason=%s targets=%d",
+                error.reason, len(stage3_payload.get("test_targets", [])),
+            )
+            return self._partial_result(stage3_payload, reason=error.reason)
+        except TestGenerationTruncatedError:
+            targets = stage3_payload.get("test_targets", [])
+            if len(targets) <= 1:
+                logger.warning(
+                    "Test-generation batch cannot be split further; returning "
+                    "partial result targets=%d",
+                    len(targets),
+                )
+                return self._partial_result(
+                    stage3_payload, reason="generation_truncated"
+                )
+            midpoint = len(targets) // 2
+            logger.warning(
+                "Retrying truncated test-generation response as two smaller batches "
+                "original_targets=%d",
+                len(targets),
+            )
+            left = self._generate_scope_with_split(
+                {**stage3_payload, "test_targets": targets[:midpoint]}, categories
+            )
+            right = self._generate_scope_with_split(
+                {**stage3_payload, "test_targets": targets[midpoint:]}, categories
+            )
+            cases = [
+                TestCase.model_validate(item)
+                for result in (left, right)
+                for item in result["generated_test_cases"]
+            ]
+            for index, case in enumerate(cases):
+                if any(previous.id == case.id for previous in cases[:index]):
+                    cases[index] = case.model_copy(update={"id": f"S{index + 1}-{case.id}"})
+            traced = self._post_process(cases, stage3_payload)
+            remaining = self._coverage_analyzer.completion_gaps(
+                traced, stage3_payload
+            )
+            return {
+                "generated_test_cases": [case.model_dump(mode="json") for case in traced],
+                "coverage_summary": self._coverage_analyzer.analyze(traced, stage3_payload),
+                "total_generated": left["total_generated"] + right["total_generated"],
+                "total_after_deduplication": len(traced),
+                "generation_status": (
+                    "partial_coverage_incomplete" if remaining else "complete"
+                ),
+                "generation_reason": (
+                    left.get("generation_reason") or right.get("generation_reason")
+                ),
+                "uncovered_requirements": remaining,
+            }
+
+    def _partial_result(
+        self, stage3_payload: dict[str, Any], *, reason: str
+    ) -> dict[str, Any]:
+        gaps = self._coverage_analyzer.completion_gaps([], stage3_payload)
+        targets = stage3_payload.get("test_targets", [])
+        return {
+            "generated_test_cases": [],
+            "coverage_summary": self._coverage_analyzer.analyze([], stage3_payload),
+            "total_generated": 0,
+            "total_after_deduplication": 0,
+            "generation_status": "partial_coverage_incomplete",
+            "generation_reason": reason,
+            "uncovered_requirements": gaps or [
+                {
+                    "symbol": target.get("symbol", "unknown"),
+                    "requirement": reason,
+                    "category": "positive",
+                    "requirement_id": f"{target.get('symbol', 'unknown')}|{reason}",
+                }
+                for target in targets
+            ],
+        }
+
+    def _generation_batches(self, stage3_payload: dict[str, Any]) -> list[dict[str, Any]]:
+        targets = stage3_payload.get("test_targets", [])
+        if not targets:
+            return [stage3_payload]
+        max_estimated_cases = max(
+            1, self._safe_output_tokens // self._estimated_tokens_per_case
+        )
+        batches: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        current_cases = 0
+        for target in sorted(targets, key=lambda item: (item.get("file", ""), item.get("symbol", ""))):
+            estimated = self._estimated_case_count([target])
+            module_changed = current and current[-1].get("file") != target.get("file")
+            exceeds = (
+                len(current) >= self._max_batch_functions
+                or current_cases + estimated > max_estimated_cases
+            )
+            if current and (module_changed or exceeds):
+                batches.append(current)
+                current, current_cases = [], 0
+            current.append(target)
+            current_cases += estimated
+        if current:
+            batches.append(current)
+        logger.info(
+            "Generation sizing targets=%d estimated_cases=%d safe_output_tokens=%d "
+            "batch_count=%d",
+            len(targets), self._estimated_case_count(targets),
+            self._safe_output_tokens, len(batches),
+        )
+        return [{**stage3_payload, "test_targets": batch} for batch in batches]
+
+    @staticmethod
+    def _estimated_case_count(targets: list[dict[str, Any]]) -> int:
+        return sum(
+            max(1, 2 * len([*target.get("branches", []), *target.get("edge_cases", [])]))
+            for target in targets
+        )
+
+    def _generate_single(
         self, stage3_payload: dict[str, Any], categories: list[str] | None = None
     ) -> dict[str, Any]:
         requested = (
@@ -169,7 +375,14 @@ class TestGenerationAgent:
         if lifecycle_behaviors:
             prompt_payload["detected_lifecycle_behaviors"] = lifecycle_behaviors
         prompt = self._prompt_builder.build_prompt(prompt_payload, requested)
-        generated = self._parse_llm_output(self._call_llm(prompt))
+        estimated_cases = (
+            prompt_payload.get("requested_regenerated_count", 0)
+            or self._estimated_case_count(stage3_payload.get("test_targets", []))
+            or 1
+        )
+        generated = self._parse_llm_output(
+            self._call_llm(prompt, estimated_cases)
+        )
         logger.info(
             "Test generation completed existing_test_cases=%d "
             "requested_regenerated_cases=%d generated_cases=%d",
@@ -181,16 +394,172 @@ class TestGenerationAgent:
         generated = self._lifecycle_detector.filter_supported(
             generated, lifecycle_behaviors
         )
+        traced = self._post_process(generated, stage3_payload)
+        generation_reason: str | None = None
+        if not is_regeneration:
+            previous_gap_count: int | None = None
+            no_progress_passes = 0
+            for completion_pass in range(1, 3):
+                gaps = self._coverage_analyzer.completion_gaps(traced, stage3_payload)
+                if not gaps:
+                    break
+                if previous_gap_count is not None and len(gaps) >= previous_gap_count:
+                    no_progress_passes += 1
+                else:
+                    no_progress_passes = 0
+                if no_progress_passes >= 2:
+                    logger.warning(
+                        "Generation completion stopped after no progress "
+                        "uncovered_requirements=%d pass=%d",
+                        len(gaps), completion_pass,
+                    )
+                    break
+                previous_gap_count = len(gaps)
+                completion_payload = {
+                    **prompt_payload,
+                    "coverage_completion_gaps": gaps,
+                    "requested_regenerated_count": len(gaps),
+                }
+                logger.info(
+                    "Generation completion pass=%d uncovered_requirements=%d",
+                    completion_pass, len(gaps),
+                )
+                try:
+                    additions = self._parse_llm_output(
+                        self._call_llm(
+                            self._prompt_builder.build_prompt(completion_payload, requested),
+                            len(gaps),
+                        )
+                    )
+                except TestGenerationTruncatedError:
+                    logger.warning(
+                        "Generation completion truncated; preserving partial suite "
+                        "pass=%d uncovered_requirements=%d",
+                        completion_pass, len(gaps),
+                    )
+                    break
+                except TestGenerationProviderExhaustedError as error:
+                    generation_reason = error.reason
+                    logger.warning(
+                        "Generation completion providers exhausted; preserving "
+                        "partial suite pass=%d reason=%s uncovered_requirements=%d",
+                        completion_pass, error.reason, len(gaps),
+                    )
+                    break
+                total_generated += len(additions)
+                processed_additions = self._post_process(additions, stage3_payload)
+                processed_additions = self._tag_completion_requirements(
+                    processed_additions, gaps
+                )
+                updated = self._post_process(
+                    [*traced, *processed_additions], stage3_payload
+                )
+                next_gap_count = len(
+                    self._coverage_analyzer.completion_gaps(updated, stage3_payload)
+                )
+                logger.info(
+                    "Generation completion progress pass=%d before=%d after=%d",
+                    completion_pass, len(gaps), next_gap_count,
+                )
+                traced = updated
+            remaining = self._coverage_analyzer.completion_gaps(traced, stage3_payload)
+        else:
+            remaining = []
+        return {
+            "generated_test_cases": [case.model_dump(mode="json") for case in traced],
+            "coverage_summary": self._coverage_analyzer.analyze(traced, stage3_payload),
+            "total_generated": total_generated,
+            "total_after_deduplication": len(traced),
+            "generation_status": (
+                "partial_coverage_incomplete" if remaining else "complete"
+            ),
+            "generation_reason": generation_reason,
+            "uncovered_requirements": remaining,
+        }
+
+    def _tag_completion_requirements(
+        self, cases: list[TestCase], gaps: list[dict[str, str]]
+    ) -> list[TestCase]:
+        tagged = list(cases)
+        for gap in gaps:
+            if gap["requirement"] == "function":
+                continue
+            branch_tokens = {
+                item.casefold()
+                for item in re.findall(r"[A-Za-z0-9]+", gap["requirement"])
+                if len(item) > 2
+            }
+            numeric_tokens = {item for item in branch_tokens if item.isdigit()}
+            best: tuple[float, int] | None = None
+            for index, case in enumerate(tagged):
+                if gap["symbol"] not in self._coverage_analyzer._symbols(case):
+                    continue
+                accepted = {gap["category"]}
+                if gap["category"] == Category.NEGATIVE.value:
+                    accepted.add(Category.BOUNDARY.value)
+                if case.category.value not in accepted:
+                    continue
+                text_tokens = {
+                    item.casefold()
+                    for item in re.findall(
+                        r"[A-Za-z0-9]+",
+                        " ".join([case.title, case.description, *case.steps, *case.expected_results]),
+                    )
+                    if len(item) > 2
+                }
+                if not numeric_tokens.issubset(text_tokens):
+                    continue
+                score = len(branch_tokens & text_tokens) / len(branch_tokens) if branch_tokens else 1
+                if score >= 0.3 and (best is None or score > best[0]):
+                    best = (score, index)
+            if best is not None:
+                index = best[1]
+                trace = dict(tagged[index].traceability or {})
+                markers = list(trace.get("coverage_requirements", []))
+                if gap["requirement_id"] not in markers:
+                    markers.append(gap["requirement_id"])
+                trace["coverage_requirements"] = markers
+                tagged[index] = tagged[index].model_copy(
+                    update={"traceability": trace}
+                )
+        return tagged
+
+    def _post_process(
+        self, generated: list[TestCase], stage3_payload: dict[str, Any]
+    ) -> list[TestCase]:
+        generated = self._filter_unsupported_http_tests(generated, stage3_payload)
         categorized = self._category_engine.assign(generated)
         prioritized = self._priority_engine.assign(categorized)
         unique = self._deduplicator.deduplicate(prioritized)
-        traced = self._traceability_mapper.map(unique, stage3_payload)
-        return {
-            "generated_test_cases": [case.model_dump(mode="json") for case in traced],
-            "coverage_summary": self._coverage_analyzer.analyze(traced),
-            "total_generated": total_generated,
-            "total_after_deduplication": len(traced),
-        }
+        return self._traceability_mapper.map(unique, stage3_payload)
+
+    @staticmethod
+    def _filter_unsupported_http_tests(
+        cases: list[TestCase], stage3_payload: dict[str, Any]
+    ) -> list[TestCase]:
+        if stage3_payload.get("api_endpoints"):
+            return cases
+        http_claim = re.compile(
+            r"\b(?:http|https|endpoint|rest|status\s+code|response\s+code|"
+            r"get\s+/|post\s+/|put\s+/|patch\s+/|delete\s+/|[1-5]\d\d\s+status)\b",
+            re.IGNORECASE,
+        )
+        supported = []
+        for case in cases:
+            text = " ".join(
+                [case.title, case.description, *case.steps, *case.expected_results]
+            )
+            trace = case.traceability or {}
+            if http_claim.search(text) or any(
+                trace.get(key) for key in ("route", "endpoint", "method", "api_routes")
+            ):
+                logger.warning(
+                    "Discarding unsupported HTTP test case id=%s: no routes detected",
+                    case.id,
+                )
+                continue
+            supported.append(case)
+        return supported
 
 
 __all__ = ["TestGenerationAgent", "TestGenerationError"]

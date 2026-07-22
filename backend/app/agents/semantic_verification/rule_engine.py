@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 from typing import Any
@@ -118,13 +119,18 @@ class VerificationRuleEngine:
             )
 
         trace = case.traceability or {}
+        invoked_symbol = self._invoked_symbol(case, source_files)
         route_reference = self._first_dict(trace.get("api_routes"))
         file_name = self._text(trace, "file", "path") or self._first_string(
             trace.get("source_files")
         )
-        symbol = self._text(trace, "symbol", "handler") or self._first_string(
+        symbol = invoked_symbol or self._text(trace, "symbol", "handler") or self._first_string(
             trace.get("symbols")
         )
+        if invoked_symbol:
+            matching_source = self._source_for_symbol(source_files, invoked_symbol)
+            if matching_source is not None:
+                file_name = matching_source["path"]
         route = self._text(trace, "route", "endpoint") or self._text(
             route_reference, "route"
         )
@@ -153,27 +159,37 @@ class VerificationRuleEngine:
                     )
                 )
                 if symbol:
-                    symbols = set(source.get("functions", [])) | set(
-                        source.get("classes", [])
+                    symbol_line = self._symbol_line(source.get("content", ""), symbol)
+                    cited_line = trace.get("line")
+                    line_matches = not isinstance(cited_line, int) or (
+                        symbol_line is not None and abs(symbol_line - cited_line) <= 2
                     )
                     status = (
                         VerificationStatus.VERIFIED
-                        if symbol in symbols
+                        if symbol_line is not None and line_matches
                         else VerificationStatus.FAILED
                     )
                     detail = (
-                        "Referenced symbol exists"
-                        if symbol in symbols
-                        else f"Referenced symbol does not exist: {symbol}"
+                        f"Referenced symbol exists at line {symbol_line}"
+                        if status == VerificationStatus.VERIFIED
+                        else f"Referenced symbol does not exist at the cited location: {symbol}"
                     )
+                    symbol_evidence = VerificationEvidence(
+                        file=source["path"], symbol=symbol, line=symbol_line,
+                        detail=detail,
+                    ) if symbol_line is not None else None
                     findings.append(
                         self._finding(
                             "symbol_exists",
                             status,
                             detail,
-                            [evidence] if symbol in symbols else [],
+                            [symbol_evidence] if symbol_evidence and line_matches else [],
                         )
                     )
+                    if status == VerificationStatus.VERIFIED:
+                        findings.append(
+                            self._behavior_finding(case, source, symbol)
+                        )
 
         if route:
             endpoint = next(
@@ -226,6 +242,199 @@ class VerificationRuleEngine:
             confidence=confidence,
             evidence=evidence,
             findings=findings,
+        )
+
+    def _behavior_finding(
+        self, case: TestCase, source: dict[str, Any], symbol: str
+    ) -> VerificationFinding:
+        content = source.get("content", "")
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            return self._finding(
+                "behavior_semantics", VerificationStatus.PARTIAL,
+                "Source could not be parsed to prove the claimed behavior",
+            )
+        function = next(
+            (
+                node for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == symbol
+            ),
+            None,
+        )
+        if function is None:
+            return self._finding(
+                "behavior_semantics", VerificationStatus.PARTIAL,
+                "The invoked function could not be resolved for behavioral verification",
+            )
+        claim = " ".join(
+            [case.title, case.description, *case.steps, *case.expected_results]
+        )
+        expected_exception = self._claimed_exception(claim)
+        raises = {
+            node.exc.func.id if isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name)
+            else node.exc.id if isinstance(node.exc, ast.Name) else None
+            for node in ast.walk(function) if isinstance(node, ast.Raise) and node.exc
+        } - {None}
+        implicit = self._implicit_exceptions(tree, function)
+        evidence = VerificationEvidence(
+            file=source["path"], symbol=symbol, line=function.lineno,
+            detail=f"Behavior analyzed from {symbol}",
+        )
+        if expected_exception:
+            found = sorted(raises | set(implicit))
+            if expected_exception in raises or expected_exception in implicit:
+                line = implicit.get(expected_exception, function.lineno)
+                exception_evidence = evidence.model_copy(update={
+                    "line": line,
+                    "detail": (
+                        f"{expected_exception} is produced by "
+                        f"{'an explicit raise' if expected_exception in raises else 'an implicit runtime operation'}"
+                    ),
+                })
+                return self._finding(
+                    "behavior_semantics", VerificationStatus.VERIFIED,
+                    f"Claimed behavior: {expected_exception}. Found a matching "
+                    f"{'raise statement' if expected_exception in raises else 'implicit exception path'} "
+                    f"in {symbol}.", [exception_evidence],
+                )
+            if self._exception_claim_is_contradicted(function):
+                actual = ", ".join(found) if found else "normal return paths only"
+                return self._finding(
+                    "behavior_semantics", VerificationStatus.FAILED,
+                    f"Claimed {expected_exception} is not raised by {symbol} for the "
+                    f"specified input. Static analysis found {actual}.", [evidence],
+                )
+            return self._finding(
+                "behavior_semantics", VerificationStatus.PARTIAL,
+                f"Claimed {expected_exception} for {symbol}, but static analysis found "
+                f"no conclusive matching or contradicting path; semantic verification is required.",
+                [evidence],
+            )
+        return_claim = re.search(
+            r"\b(?:should\s+|will\s+|must\s+)?returns?\b"
+            r"(?:\s+(?:the|a|an|value|result|explicitly|always|is|be)){0,4}\s+"
+            r"([+-]?\d+(?:\.\d+)?|true|false|none)\b",
+            claim, re.IGNORECASE,
+        )
+        if return_claim is None:
+            return_claim = re.search(
+                r"\b(?:result|outcome|value)\s+is\s+"
+                r"([+-]?\d+(?:\.\d+)?|true|false|none)\b",
+                claim, re.IGNORECASE,
+            )
+        if return_claim:
+            expected = return_claim.group(1).casefold()
+            literals = {
+                str(node.value.value).casefold()
+                for node in ast.walk(function)
+                if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
+            }
+            status = (
+                VerificationStatus.VERIFIED
+                if expected in literals else VerificationStatus.FAILED
+            )
+            actual = ", ".join(sorted(literals)) or "no literal return values"
+            return self._finding(
+                "behavior_semantics", status,
+                (
+                    f"Claimed return {expected} is explicitly present in {symbol}."
+                    if status == VerificationStatus.VERIFIED
+                    else f"Claimed return {expected} was not found in {symbol}. "
+                    f"Static analysis found {actual}."
+                ),
+                [evidence],
+            )
+        return self._finding(
+            "behavior_semantics", VerificationStatus.PARTIAL,
+            "Structural evidence exists, but the behavioral expectation is not mechanically proven",
+            [evidence],
+        )
+
+    @staticmethod
+    def _claimed_exception(claim: str) -> str | None:
+        if not re.search(r"\b(?:raise[sd]?|throws?|exception|error)\b", claim, re.I):
+            return None
+        explicit = re.findall(
+            r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b", claim
+        )
+        if explicit:
+            return explicit[0]
+        if re.search(r"\bvalidation\s+(?:error|exception)\b", claim, re.I):
+            return "ValueError"
+        return None
+
+    @staticmethod
+    def _implicit_exceptions(
+        tree: ast.AST, function: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> dict[str, int]:
+        container_types: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.Assign, ast.AnnAssign))
+                and isinstance(getattr(node, "value", None), (ast.Dict, ast.List, ast.Tuple))
+            ):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                kind = "KeyError" if isinstance(node.value, ast.Dict) else "IndexError"
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        container_types[target.id] = kind
+        implicit: dict[str, int] = {}
+        for node in ast.walk(function):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                kind = container_types.get(node.value.id)
+                if kind:
+                    implicit.setdefault(kind, node.lineno)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                implicit.setdefault("AttributeError", node.lineno)
+        return implicit
+
+    @staticmethod
+    def _exception_claim_is_contradicted(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> bool:
+        uncertain = any(
+            isinstance(node, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom))
+            for node in ast.walk(function)
+        )
+        has_return = any(isinstance(node, ast.Return) for node in ast.walk(function))
+        return has_return and not uncertain
+
+    @classmethod
+    def _invoked_symbol(
+        cls, case: TestCase, source_files: list[dict[str, Any]]
+    ) -> str | None:
+        text = " ".join([case.title, case.description, *case.steps])
+        called = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
+        available = {
+            node.name
+            for source in source_files
+            for node in cls._function_nodes(source.get("content", ""))
+        }
+        return next((name for name in called if name in available), None)
+
+    @staticmethod
+    def _function_nodes(content: str) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            return []
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+
+    @classmethod
+    def _source_for_symbol(
+        cls, source_files: list[dict[str, Any]], symbol: str
+    ) -> dict[str, Any] | None:
+        return next(
+            (
+                source for source in source_files
+                if any(node.name == symbol for node in cls._function_nodes(source.get("content", "")))
+            ),
+            None,
         )
 
     @staticmethod
@@ -321,6 +530,22 @@ class VerificationRuleEngine:
     def _finding(check, status, detail, evidence=None) -> VerificationFinding:
         return VerificationFinding(
             check=check, status=status, detail=detail, evidence=evidence or []
+        )
+
+    @staticmethod
+    def _symbol_line(content: str, symbol: str) -> int | None:
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            return None
+        return next(
+            (
+                node.lineno
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == symbol
+            ),
+            None,
         )
 
     @staticmethod

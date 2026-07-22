@@ -21,6 +21,12 @@ uncertain or unsupported conclusions as ambiguities.
 
 Focus on responsibilities, entrypoints, APIs, data models, business rules,
 execution flows, dependencies, side effects, failure behavior, and testable units.
+Report an API endpoint only when the supplied source directly contains its route
+decorator and a concrete decorated handler. Copy the method, path, handler, and
+file from that source evidence. Omit endpoint entries with no handler and never
+infer additional HTTP methods for the same path.
+Enumerate every discovered function as a test target. For each test target, list
+every conditional outcome in branches and exact boundary values in edge_cases.
 Do not generate test code. Do not expose absolute filesystem paths, secrets, or
 credentials. Use only project-relative paths present in the supplied context.
 

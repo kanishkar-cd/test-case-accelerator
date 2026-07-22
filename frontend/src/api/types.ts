@@ -65,8 +65,11 @@ export interface TestCase {
 export interface TestGeneration {
   generated_test_cases: TestCase[]
   coverage_summary: Record<string, number>
-  total_generated: number; total_after_deduplication: number
-}
+    total_generated: number; total_after_deduplication: number
+    generation_status?: 'complete' | 'partial_coverage_incomplete'
+    generation_reason?: string | null
+    uncovered_requirements?: Array<Record<string, string>>
+  }
 export interface Evidence { file: string; symbol?: string | null; line?: number | null; detail: string }
 export interface Finding { check: string; status: 'Verified' | 'Partial' | 'Failed'; detail: string; evidence: Evidence[] }
 export interface VerificationItem {
@@ -99,4 +102,7 @@ export interface QualityLoop {
   improvement_metrics: { initial_score: number; final_score: number; score_delta: number; initial_verified: number; final_verified: number; verified_delta: number }
   stopping_reason: string; initial_score: number; final_score: number
   regeneration_plans: RegenerationPlan[]; optimized_test_suite: TestCase[]
+  processing_status?: 'completed' | 'partial_success' | 'in_progress'
+  resume_point?: string
+  final_exit_reason?: string
 }

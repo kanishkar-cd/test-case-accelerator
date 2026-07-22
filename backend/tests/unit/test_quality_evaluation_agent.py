@@ -91,6 +91,33 @@ def test_ai_evaluation_is_normalized_to_configured_threshold_and_iteration() -> 
         iteration=2,
     )
 
-    assert result.overall_score == 92
-    assert result.threshold_met is True
+    assert result.overall_score == 0
+    assert result.threshold_met is False
     assert result.iteration == 2
+
+
+def test_quality_is_gated_by_discovered_target_coverage_and_failed_evidence() -> None:
+    cases = [{
+        "id": "TC-1", "title": "Valid login", "description": "Login succeeds",
+        "category": "positive", "priority": "high", "severity": "major",
+        "steps": ["Log in"], "expected_results": ["Access granted"],
+        "traceability": {"symbol": "login", "symbols": ["login"]},
+    }]
+    verification = {
+        "results": [{"test_case_id": "TC-1", "status": "Failed", "confidence": .95,
+                     "evidence": [], "findings": []}],
+        "summary": {"verified": 0, "partial": 0, "failed": 1}, "total_verified": 0,
+    }
+    stage3 = {"test_targets": [
+        {"symbol": "login", "file": "auth.py", "behavior": "Login"},
+        {"symbol": "transfer", "file": "transaction.py", "behavior": "Transfer"},
+    ]}
+
+    result = Evaluator().evaluate(cases, verification, stage3, threshold=90, iteration=1)
+
+    assert result.dimension_scores.coverage == 50
+    assert result.dimension_scores.completeness == 50
+    assert result.dimension_scores.correctness == 0
+    assert result.overall_score <= 50
+    assert result.threshold_met is False
+    assert "performance" not in " ".join(result.recommendations).lower()

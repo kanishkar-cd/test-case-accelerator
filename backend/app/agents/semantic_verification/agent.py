@@ -66,6 +66,7 @@ class TestVerificationAgent:
         self._max_retry_delay = max_retry_delay
         self._rule_confidence_threshold = rule_confidence_threshold
         self._sleep = sleep
+        self._last_provider_failure_reason: str | None = None
 
     def verify(
         self,
@@ -81,6 +82,7 @@ class TestVerificationAgent:
             ) from error
 
         rule_results = self._rule_engine.verify(cases, stage3_payload, source_files)
+        self._last_provider_failure_reason = None
         low_ids = {
             item.test_case_id
             for item in rule_results
@@ -89,6 +91,16 @@ class TestVerificationAgent:
         low_cases = [case for case in cases if case.id in low_ids]
         low_rules = [item for item in rule_results if item.test_case_id in low_ids]
         resolved = {item.test_case_id: item for item in rule_results if item.test_case_id not in low_ids}
+        for item in rule_results:
+            logger.info(
+                "Verification routing test_case_id=%s rule_confidence=%.3f "
+                "semantic_verification_invoked=%s escalation_reason=%s",
+                item.test_case_id, item.confidence, item.test_case_id in low_ids,
+                (
+                    "rule_confidence_below_threshold"
+                    if item.test_case_id in low_ids else "rule_evidence_sufficient"
+                ),
+            )
         if low_cases:
             llm_results = self._verify_with_llm(
                 low_cases, stage3_payload, source_files, low_rules
@@ -98,8 +110,30 @@ class TestVerificationAgent:
                 if llm_results is None
                 else self._merge(low_rules, llm_results)
             )
+            if llm_results is None:
+                fallback_percentage = len(low_rules) / len(cases) * 100 if cases else 0
+                if fallback_percentage > 50:
+                    logger.warning(
+                        "Semantic verification fallback threshold exceeded "
+                        "fallback_percentage=%.2f provider_failure_reason=%s "
+                        "affected_tests=%d total_tests=%d",
+                        fallback_percentage,
+                        self._last_provider_failure_reason or "unknown",
+                        len(low_rules), len(cases),
+                    )
             resolved.update({item.test_case_id: item for item in reviewed})
         merged = [resolved[case.id] for case in cases]
+        merged = [
+            self._enforce_verified_completeness(case, result)
+            for case, result in zip(cases, merged, strict=True)
+        ]
+        for item in merged:
+            logger.info(
+                "Verification completed test_case_id=%s final_status=%s "
+                "final_confidence=%.3f verification_path=%s",
+                item.test_case_id, item.status.value, item.confidence,
+                item.verification_path.value,
+            )
         summary = VerificationSummary(
             verified=sum(item.status == VerificationStatus.VERIFIED for item in merged),
             partial=sum(item.status == VerificationStatus.PARTIAL for item in merged),
@@ -111,6 +145,34 @@ class TestVerificationAgent:
             total_verified=summary.verified,
         ).model_dump(mode="json")
 
+    @staticmethod
+    def _enforce_verified_completeness(
+        case: TestCase, result: TestCaseVerification
+    ) -> TestCaseVerification:
+        if result.status != VerificationStatus.VERIFIED:
+            return result
+        missing = []
+        if not case.title.strip():
+            missing.append("title")
+        if not any(item.strip() for item in case.steps):
+            missing.append("steps")
+        if not any(item.strip() for item in case.expected_results):
+            missing.append("expected_results")
+        if not result.evidence:
+            missing.append("evidence")
+        if not missing:
+            return result
+        finding = VerificationFinding(
+            check="verified_record_completeness",
+            status=VerificationStatus.PARTIAL,
+            detail=f"Verified record is missing: {', '.join(missing)}",
+        )
+        return result.model_copy(update={
+            "status": VerificationStatus.PARTIAL,
+            "confidence": min(result.confidence, 0.5),
+            "findings": [*result.findings, finding],
+        })
+
     def _verify_with_llm(
         self,
         cases: list[TestCase],
@@ -119,6 +181,7 @@ class TestVerificationAgent:
         rule_results: list[TestCaseVerification],
     ) -> list[TestCaseVerification] | None:
         if self._client is None:
+            self._last_provider_failure_reason = "provider_not_configured"
             return None
         prompt = json.dumps(
             {
@@ -147,6 +210,7 @@ class TestVerificationAgent:
                 return batch.verifications
             except Exception as error:
                 if attempt == self._max_provider_attempts:
+                    self._last_provider_failure_reason = type(error).__name__
                     logger.warning(
                         "Test-verification provider unavailable after %d attempt(s): %s",
                         attempt,
@@ -248,8 +312,32 @@ class TestVerificationAgent:
                     )
                 )
                 continue
+            llm_findings = list(llm.findings)
+            if (
+                llm.status == VerificationStatus.VERIFIED
+                and any(
+                    item.check == "behavior_semantics"
+                    and item.status == VerificationStatus.PARTIAL
+                    for item in rule.findings
+                )
+                and not any(item.check == "behavior_semantics" for item in llm_findings)
+            ):
+                llm_findings.append(VerificationFinding(
+                    check="behavior_semantics",
+                    status=VerificationStatus.VERIFIED,
+                    detail="Semantic verification confirmed the behavioral expectation",
+                    evidence=llm.evidence,
+                ))
+            rule_findings = [
+                item for item in rule.findings
+                if not (
+                    llm.status == VerificationStatus.VERIFIED
+                    and item.check == "behavior_semantics"
+                    and item.status == VerificationStatus.PARTIAL
+                )
+            ]
             findings = TestVerificationAgent._consolidate_findings(
-                [*rule.findings, *llm.findings]
+                [*rule_findings, *llm_findings]
             )
             declared_status = TestVerificationAgent._strongest_status(
                 rule.status, llm.status

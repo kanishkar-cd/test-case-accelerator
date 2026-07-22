@@ -159,7 +159,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         addJobActivity(projectId, 'Evidence checked', `${verification.summary.verified} tests verified against source evidence.`)
 
         updateJob(projectId, { stage: 'Improving weak coverage automatically', progress: 84, estimatedTime: 'Under a minute', iteration: 1 })
-        const quality = await api.optimize(projectId, understanding.run_id, generation.generated_test_cases, verification)
+        let quality = await api.optimize(projectId, understanding.run_id, generation.generated_test_cases, verification)
+        for (let resumeAttempt = 1; quality.processing_status === 'partial_success' && resumeAttempt <= 2; resumeAttempt += 1) {
+          setProjectArtifacts(projectId, { dependency, understanding, generation: quality.test_generation, verification: quality.test_verification, quality })
+          updateJob(projectId, { stage: 'Waiting for AI capacity', status: 'running', estimatedTime: 'Resuming automatically', iteration: quality.iterations })
+          addJobActivity(projectId, 'Optimization paused', `Providers are cooling down. Resume attempt ${resumeAttempt} will start automatically.`)
+          await new Promise(resolve => window.setTimeout(resolve, 5000))
+          quality = await api.optimize(projectId, understanding.run_id, quality.test_generation.generated_test_cases, quality.test_verification)
+        }
         addJobActivity(projectId, 'Quality target evaluated', `${quality.iterations} optimization iteration${quality.iterations === 1 ? '' : 's'} completed.`)
 
         updateJob(projectId, { stage: 'Preparing your final workspace', progress: 96, estimatedTime: 'A few seconds', iteration: quality.iterations })
@@ -188,7 +195,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const projectId = activeProjectId
     let cancelled = false
     setArtifactsLoading(true)
-    api.pipelineState(projectId).then((state) => {
+    let timer: number | undefined
+    const poll = () => api.pipelineState(projectId).then((state) => {
       if (cancelled) return
       setProjectArtifacts(projectId, {
         dependency: state.dependency ?? undefined,
@@ -197,8 +205,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         verification: state.verification ?? undefined,
         quality: state.quality ?? undefined,
       })
-    }).catch(() => undefined).finally(() => { if (!cancelled) setArtifactsLoading(false) })
-    return () => { cancelled = true }
+      if (state.quality?.processing_status === 'in_progress' || state.quality?.processing_status === 'partial_success') {
+        timer = window.setTimeout(poll, 3000)
+      }
+    }).catch(() => {
+      if (!cancelled) timer = window.setTimeout(poll, 5000)
+    }).finally(() => { if (!cancelled) setArtifactsLoading(false) })
+    void poll()
+    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer) }
   }, [activeProjectId])
 
   const value = useMemo(() => ({

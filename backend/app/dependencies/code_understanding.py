@@ -42,34 +42,55 @@ CodeUnderstandingRepositoryDependency = Annotated[
 ]
 
 
-def _get_structured_output_client() -> ResilientStructuredOutputClient:
+def _get_structured_output_client(
+    *, max_completion_tokens: int | None = None
+) -> ResilientStructuredOutputClient:
     validate_llm_provider_configuration(settings)
+    providers = {}
     if (
-        settings.groq_api_key is None
-        or not settings.groq_api_key.get_secret_value().strip()
+        settings.groq_api_key is not None
+        and settings.groq_api_key.get_secret_value().strip()
     ):
-        raise RuntimeError("GROQ_API_KEY is required")
-    primary = GroqStructuredOutputClient(
-        client=OpenAI(
-            api_key=settings.groq_api_key.get_secret_value(),
-            base_url="https://api.groq.com/openai/v1",
-            max_retries=0,
-        ),
-        model=settings.groq_model,
-    )
-    fallback = None
+        providers["groq"] = GroqStructuredOutputClient(
+            client=OpenAI(
+                api_key=settings.groq_api_key.get_secret_value(),
+                base_url="https://api.groq.com/openai/v1",
+                max_retries=0,
+            ),
+            model=settings.groq_model,
+            max_completion_tokens=max_completion_tokens,
+            model_max_output_tokens=settings.groq_model_max_output_tokens,
+            tokens_per_minute=settings.groq_tokens_per_minute,
+            requests_per_minute=settings.groq_requests_per_minute,
+            token_reserve=settings.llm_token_preflight_reserve,
+        )
     if (
         settings.cerebras_api_key is not None
         and settings.cerebras_api_key.get_secret_value().strip()
     ):
-        fallback = GroqStructuredOutputClient(
+        providers["cerebras"] = GroqStructuredOutputClient(
             client=OpenAI(
                 api_key=settings.cerebras_api_key.get_secret_value(),
                 base_url="https://api.cerebras.ai/v1",
                 max_retries=0,
             ),
             model=settings.cerebras_model,
+            max_completion_tokens=max_completion_tokens,
+            model_max_output_tokens=settings.cerebras_model_max_output_tokens,
+            tokens_per_minute=settings.cerebras_tokens_per_minute,
+            requests_per_minute=settings.cerebras_requests_per_minute,
+            token_reserve=settings.llm_token_preflight_reserve,
         )
+    primary = providers.get(settings.primary_llm_provider)
+    if primary is None:
+        raise RuntimeError(
+            f"{settings.primary_llm_provider.upper()}_API_KEY is required"
+        )
+    fallback = (
+        providers.get(settings.fallback_llm_provider)
+        if settings.fallback_llm_provider != settings.primary_llm_provider
+        else None
+    )
     return ResilientStructuredOutputClient(
         primary,
         fallback,
@@ -92,7 +113,14 @@ CodeUnderstandingAgentDependency = Annotated[
 
 
 def get_test_generation_agent() -> TestGenerationAgent:
-    return TestGenerationAgent(client=_get_structured_output_client())
+    return TestGenerationAgent(
+        client=_get_structured_output_client(
+            max_completion_tokens=settings.test_generation_max_completion_tokens
+        ),
+        max_batch_functions=settings.test_generation_batch_max_functions,
+        estimated_tokens_per_case=settings.test_generation_estimated_tokens_per_case,
+        safe_output_tokens=settings.test_generation_safe_output_tokens,
+    )
 
 
 TestGenerationAgentDependency = Annotated[

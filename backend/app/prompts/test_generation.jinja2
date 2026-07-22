@@ -3,9 +3,10 @@ Generate test cases from the following code-understanding result.
 Cover these categories: {{ categories | join(", ") }}.
 
 Return one JSON object with exactly this shape:
-{"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "functional", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": {"source_files": ["..."], "symbols": ["..."], "api_routes": [], "business_rules": [], "execution_flows": []}}]}
+{"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "positive", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": {"source_files": ["..."], "symbols": ["..."], "api_routes": [], "business_rules": [], "execution_flows": []}}]}
 
 Populate traceability from the supplied code-understanding result only. Map each test to relevant source files, symbols, API routes, business rules, and execution flows.
+Cover every test target and every listed branch. Each branch requires a positive test and an applicable negative or boundary test before the suite is complete.
 Valid category values are: positive, negative, boundary, security, exception/integration.
 Valid priority values are: critical, high, medium, low.
 Valid severity values are: blocker, critical, major, minor, trivial.
@@ -25,6 +26,11 @@ Generate at most {{ payload.requested_regenerated_count }} additional or replace
 
 Generate only new test cases requested by ADD actions and replacements requested by UPDATE actions. Do not generate output for REMOVE actions. Do not reproduce the existing suite. Verified cases are preserved and merged by the backend.
 The response contract is unchanged from standard generation: return the exact same test_cases JSON object and all of the same required fields and enum values described above.
+{% endif %}
+
+{% if payload.coverage_completion_gaps %}
+This is a mandatory coverage-completion pass. Generate tests for every uncovered requirement below. Do not repeat tests already represented.
+Uncovered function and branch requirements: {{ payload.coverage_completion_gaps | tojson }}
 {% endif %}
 
 Code-understanding result:

@@ -16,6 +16,7 @@ from app.agents.code_understanding.agent import (
 from app.agents.test_generation.test_generation_agent import TestGenerationAgent
 from app.agents.semantic_verification.agent import TestVerificationAgent
 from app.schemas.test_case import TestCase
+from app.schemas.enums import Category
 from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
 from app.agents.quality_evaluation.agent import TestQualityEvaluationAgent
 from app.services.quality_loop_service import QualityLoopService
@@ -318,17 +319,39 @@ class CodeUnderstandingService:
                 ],
                 "coverage_summary": {
                     "requirement_coverage": 0.0,
-                    "category_coverage": round(categories / 9 * 100, 2),
+                    "category_coverage": round(categories / len(tuple(Category)) * 100, 2),
                 },
                 "total_generated": len(test_cases),
                 "total_after_deduplication": len(test_cases),
             }
+            resume_state = (run.result or {}).get("quality_checkpoint")
+            if resume_state:
+                logger.info(
+                    "Resuming quality optimization run_id=%s resume_point=%s "
+                    "iteration=%s",
+                    run.id, resume_state.get("resume_point"),
+                    resume_state.get("next_iteration"),
+                )
+
+            def persist_checkpoint(phase: str, payload: dict) -> None:
+                logger.info(
+                    "Persisting quality checkpoint run_id=%s resume_point=%s "
+                    "iteration=%s phase=%s",
+                    run.id, payload.get("resume_point"),
+                    payload.get("next_iteration"), phase,
+                )
+                self._code_understanding_repository.save_quality_checkpoint(
+                    run, payload
+                )
+
             operation = "QualityLoopService.run"
             optimized = self._quality_loop_service.run(
                 stage3_payload,
                 source_files,
                 generation,
                 initial_verification=verification,
+                resume_state=resume_state,
+                checkpoint=persist_checkpoint,
             )
             operation = "CodeUnderstandingRepository.save_quality_optimization"
             self._code_understanding_repository.save_quality_optimization(
