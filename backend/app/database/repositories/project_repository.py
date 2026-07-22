@@ -45,19 +45,37 @@ class ProjectRepository:
         self._commit_and_refresh(existing_project)
         return existing_project
 
-    def delete(self, project_id: uuid.UUID) -> Project | None:
+    def delete(
+        self,
+        project_id: uuid.UUID,
+        *,
+        commit: bool = True,
+    ) -> Project | None:
         project = self.get_by_id(project_id)
         if project is None:
             return None
 
         self._session.delete(project)
         try:
-            self._session.commit()
+            if commit:
+                self._session.commit()
+            else:
+                self._session.flush()
         except SQLAlchemyError:
             self._session.rollback()
             raise
 
         return project
+
+    def commit(self) -> None:
+        try:
+            self._session.commit()
+        except SQLAlchemyError:
+            self._session.rollback()
+            raise
+
+    def rollback(self) -> None:
+        self._session.rollback()
 
     def update_status(
         self,

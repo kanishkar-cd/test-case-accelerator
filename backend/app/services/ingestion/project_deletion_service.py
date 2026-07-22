@@ -1,7 +1,6 @@
 import uuid
 from pathlib import Path
 
-from app.database.models.project import Project
 from app.database.repositories.project_repository import ProjectRepository
 from app.services.ingestion.storage_service import StorageService
 
@@ -26,14 +25,17 @@ class ProjectDeletionService:
         if project is None:
             return False
 
-        project_snapshot = self._snapshot_project(project)
         staged_directory = self._storage_service.stage_project_directory_for_deletion(
             project_id
         )
 
         try:
-            deleted_project = self._project_repository.delete(project_id)
+            deleted_project = self._project_repository.delete(
+                project_id,
+                commit=False,
+            )
         except Exception as error:
+            self._rollback_database(error)
             self._restore_storage(project_id, staged_directory, error)
             raise
 
@@ -48,31 +50,14 @@ class ProjectDeletionService:
                     staged_directory,
                 )
             except Exception as error:
-                self._compensate_failed_deletion(
-                    project_id,
-                    project_snapshot,
-                    staged_directory,
-                    error,
-                )
+                self._rollback_database(error)
+                self._restore_storage(project_id, staged_directory, error)
                 raise ProjectDeletionError(
-                    "Project deletion failed and recovery was attempted"
+                    "Project deletion failed and was rolled back"
                 ) from error
 
+        self._project_repository.commit()
         return True
-
-    @staticmethod
-    def _snapshot_project(project: Project) -> Project:
-        return Project(
-            id=project.id,
-            name=project.name,
-            description=project.description,
-            source_type=project.source_type,
-            github_url=project.github_url,
-            storage_path=project.storage_path,
-            status=project.status,
-            created_at=project.created_at,
-            updated_at=project.updated_at,
-        )
 
     def _restore_storage(
         self,
@@ -95,18 +80,10 @@ class ProjectDeletionService:
                 f"Project storage recovery failed: {recovery_error}"
             )
 
-    def _compensate_failed_deletion(
-        self,
-        project_id: uuid.UUID,
-        project_snapshot: Project,
-        staged_directory: Path,
-        original_error: Exception,
-    ) -> None:
-        self._restore_storage(project_id, staged_directory, original_error)
-
+    def _rollback_database(self, original_error: Exception) -> None:
         try:
-            self._project_repository.create(project_snapshot)
+            self._project_repository.rollback()
         except Exception as recovery_error:
             original_error.add_note(
-                f"Project database recovery failed: {recovery_error}"
+                f"Project database rollback failed: {recovery_error}"
             )

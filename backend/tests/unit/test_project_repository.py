@@ -72,3 +72,30 @@ def test_delete_project(project_factory: Callable[..., Project]) -> None:
     assert result is project
     session.delete.assert_called_once_with(project)
     session.commit.assert_called_once_with()
+
+
+def test_delete_project_without_commit(
+    project_factory: Callable[..., Project],
+) -> None:
+    session = MagicMock(spec=Session)
+    repository = ProjectRepository(session)
+    project = project_factory()
+    session.get.return_value = project
+
+    result = repository.delete(project.id, commit=False)
+
+    assert result is project
+    session.delete.assert_called_once_with(project)
+    session.flush.assert_called_once_with()
+    session.commit.assert_not_called()
+
+
+def test_transaction_controls() -> None:
+    session = MagicMock(spec=Session)
+    repository = ProjectRepository(session)
+
+    repository.commit()
+    repository.rollback()
+
+    session.commit.assert_called_once_with()
+    session.rollback.assert_called_once_with()

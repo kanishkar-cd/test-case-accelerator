@@ -37,7 +37,9 @@ def test_successful_delete(
     assert service.delete_project(project.id) is True
     assert not directory.exists()
     assert not (tmp_path / f".deleting-{project.id}").exists()
-    repository.delete.assert_called_once_with(project.id)
+    repository.delete.assert_called_once_with(project.id, commit=False)
+    repository.commit.assert_called_once_with()
+    repository.rollback.assert_not_called()
 
 
 def test_restore_on_database_failure(
@@ -53,6 +55,8 @@ def test_restore_on_database_failure(
 
     assert directory.is_dir()
     assert (directory / "file.py").is_file()
+    repository.rollback.assert_called_once_with()
+    repository.commit.assert_not_called()
 
 
 def test_restore_on_filesystem_failure(
@@ -69,10 +73,13 @@ def test_restore_on_filesystem_failure(
         service.delete_project(project.id)
 
     assert directory.is_dir()
-    repository.create.assert_called_once()
+    assert (directory / "file.py").read_text(encoding="utf-8") == "content"
+    repository.rollback.assert_called_once_with()
+    repository.commit.assert_not_called()
+    repository.create.assert_not_called()
 
 
-def test_compensation_failure_is_recorded(
+def test_rollback_failure_is_recorded(
     tmp_path: Path,
     project_factory: Callable[..., Project],
 ) -> None:
@@ -81,13 +88,13 @@ def test_compensation_failure_is_recorded(
     storage.delete_staged_project_directory = MagicMock(
         side_effect=OSError("filesystem failure")
     )
-    repository.create.side_effect = SQLAlchemyError("recovery failure")
+    repository.rollback.side_effect = SQLAlchemyError("rollback failure")
 
     with pytest.raises(ProjectDeletionError) as captured:
         service.delete_project(project.id)
 
     assert captured.value.__cause__ is not None
     assert any(
-        "database recovery failed" in note.lower()
+        "database rollback failed" in note.lower()
         for note in captured.value.__cause__.__notes__
     )
