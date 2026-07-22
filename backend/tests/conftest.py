@@ -4,6 +4,10 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from unittest.mock import patch
+
+from app.database.models.project import Project, ProjectSourceType, ProjectStatus
+from app.main import app
 
 @pytest.fixture
 def mocker():
@@ -18,10 +22,6 @@ def mocker():
             """
             return self._patch(target, **kwargs).start()
     return SimpleMocker()
-
-from app.database.models.project import Project, ProjectSourceType, ProjectStatus
-from app.main import app
-
 
 @pytest.fixture
 def project_factory() -> Callable[..., Project]:
@@ -45,6 +45,13 @@ def project_factory() -> Callable[..., Project]:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
+    # Integration tests replace persistence dependencies with controlled
+    # fakes; schema-drift behavior is covered independently.
+    with (
+        patch("app.main.validate_database_schema"),
+        patch("app.main.check_redis_health"),
+        patch("app.main.close_redis_client"),
+        TestClient(app) as test_client,
+    ):
         yield test_client
     app.dependency_overrides.clear()

@@ -41,6 +41,23 @@ class QualityLoopService:
         self._minimum_improvement_delta = minimum_improvement_delta
         self._regeneration_batch_size = max(1, regeneration_batch_size)
 
+    def cache_fingerprint(self) -> dict[str, Any]:
+        """Return all stable quality-loop and regeneration policy settings.
+
+        Returns:
+            JSON-compatible optimization, model, threshold, and iteration policy.
+        """
+        return {
+            "threshold": self._threshold,
+            "max_iterations": self._max_iterations,
+            "minimum_improvement_delta": self._minimum_improvement_delta,
+            "regeneration_batch_size": self._regeneration_batch_size,
+            "regeneration_policy": "preserve-verified-update-weak-add-gaps-v1",
+            "generator": self._generator.cache_fingerprint(),
+            "verifier": self._verifier.cache_fingerprint(),
+            "evaluator": self._evaluator.cache_fingerprint(),
+        }
+
     def run(
         self,
         stage3_payload: dict[str, Any],

@@ -66,3 +66,10 @@ Create and apply migrations through Alembic after database models are introduced
 alembic revision --autogenerate -m "migration description"
 alembic upgrade head
 ```
+
+The API validates the live Alembic revision during startup and refuses to
+serve requests when the database is behind the application migration head.
+Container deployments include the Alembic configuration and migration files.
+Migrations can be applied explicitly with `alembic upgrade head`, or before
+container startup by setting `RUN_DATABASE_MIGRATIONS=true`. Automatic
+migration remains disabled by default for backward-compatible deployments.

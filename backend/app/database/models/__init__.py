@@ -10,6 +10,12 @@ from app.database.models.project import (
     ProjectSourceType,
     ProjectStatus,
 )
+from app.database.models.runtime_validation import (
+    RuntimeExecutionResult,
+    RuntimeTestStatus,
+    RuntimeValidationRun,
+    RuntimeValidationStatus,
+)
 
 __all__ = [
     "AnalysisStatus",
@@ -20,4 +26,8 @@ __all__ = [
     "Project",
     "ProjectSourceType",
     "ProjectStatus",
+    "RuntimeExecutionResult",
+    "RuntimeTestStatus",
+    "RuntimeValidationRun",
+    "RuntimeValidationStatus",
 ]

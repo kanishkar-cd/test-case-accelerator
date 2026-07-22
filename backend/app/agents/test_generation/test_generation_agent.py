@@ -106,6 +106,22 @@ class TestGenerationAgent:
         self._estimated_tokens_per_case = estimated_tokens_per_case
         self._safe_output_tokens = safe_output_tokens
 
+    def cache_fingerprint(self) -> dict[str, Any]:
+        """Return every stable agent setting that influences generation output.
+
+        Returns:
+            JSON-compatible prompt, model, batching, and token-budget settings.
+        """
+        return {
+            "model_name": self.model_name,
+            "prompt_hash": self._prompt_builder.cache_fingerprint(),
+            "system_prompt": TEST_GENERATION_SYSTEM_PROMPT,
+            "max_batch_functions": self._max_batch_functions,
+            "estimated_tokens_per_case": self._estimated_tokens_per_case,
+            "safe_output_tokens": self._safe_output_tokens,
+            "categories": [item.value for item in Category],
+        }
+
     def _call_llm(self, prompt: str, estimated_cases: int = 1) -> str:
         if self._client is None:
             raise TestGenerationError("A test-generation client is required")

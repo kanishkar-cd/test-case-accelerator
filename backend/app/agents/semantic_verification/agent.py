@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import hashlib
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -23,6 +24,13 @@ from app.schemas.test_verification import (
 )
 
 logger = logging.getLogger(__name__)
+SEMANTIC_VERIFICATION_PROMPT_VERSION = "1.0.0"
+SEMANTIC_VERIFICATION_SYSTEM_PROMPT = (
+    "Verify every test case against only the supplied backend code. "
+    "Check routes, request and response models, status codes, input validations, "
+    "and exception handling. Cite file, symbol, and line when available. Return "
+    "one result per test_case_id. Do not invent evidence."
+)
 
 
 class TestVerificationError(RuntimeError):
@@ -52,6 +60,7 @@ class TestVerificationAgent:
         max_retry_delay: float = 2.0,
         rule_confidence_threshold: float = 0.8,
         sleep: Callable[[float], None] = time.sleep,
+        model_name: str = "unknown",
     ) -> None:
         if max_provider_attempts < 1:
             raise ValueError("max_provider_attempts must be at least 1")
@@ -67,6 +76,26 @@ class TestVerificationAgent:
         self._rule_confidence_threshold = rule_confidence_threshold
         self._sleep = sleep
         self._last_provider_failure_reason: str | None = None
+        self._model_name = model_name
+
+    def cache_fingerprint(self) -> dict[str, Any]:
+        """Return stable prompt, model, threshold, and retry configuration.
+
+        Returns:
+            JSON-compatible values affecting deterministic verification output.
+        """
+        return {
+            "prompt_version": SEMANTIC_VERIFICATION_PROMPT_VERSION,
+            "semantic_prompt_hash": hashlib.sha256(
+                SEMANTIC_VERIFICATION_SYSTEM_PROMPT.encode("utf-8")
+            ).hexdigest(),
+            "model_name": self._model_name,
+            "max_provider_attempts": self._max_provider_attempts,
+            "retry_base_delay": self._retry_base_delay,
+            "max_retry_delay": self._max_retry_delay,
+            "rule_confidence_threshold": self._rule_confidence_threshold,
+            "rule_engine": type(self._rule_engine).__qualname__,
+        }
 
     def verify(
         self,
@@ -195,13 +224,7 @@ class TestVerificationAgent:
         for attempt in range(1, self._max_provider_attempts + 1):
             try:
                 response = self._client.generate_structured(
-                    system_prompt=(
-                        "Verify every test case against only the supplied backend code. "
-                        "Check routes, request and response models, status codes, input "
-                        "validations, and exception handling. Cite file, symbol, and line "
-                        "when available. Return one result per test_case_id. Do not "
-                        "invent evidence."
-                    ),
+                    system_prompt=SEMANTIC_VERIFICATION_SYSTEM_PROMPT,
                     user_prompt=prompt,
                     response_model=LLMVerificationBatch,
                 )

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 import logging
+import hashlib
+import json
 from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,6 +30,7 @@ from app.database.repositories.dependency_repository import DependencyRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.prompts.code_understanding import PROMPT_VERSION
 from app.services.ingestion.storage_service import StorageService
+from app.infrastructure.redis import CacheKeyBuilder, CacheManager, CacheTTL
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +82,7 @@ class CodeUnderstandingService:
         quality_evaluation_agent: TestQualityEvaluationAgent | None = None,
         quality_loop_service: QualityLoopService | None = None,
         quality_threshold: float = 90,
+        cache_manager: CacheManager | None = None,
     ) -> None:
         if max_file_characters <= 0 or max_total_characters <= 0:
             raise ValueError("Code-understanding context limits must be positive")
@@ -97,6 +101,7 @@ class CodeUnderstandingService:
         self._prompt_version = prompt_version
         self._max_file_characters = max_file_characters
         self._max_total_characters = max_total_characters
+        self._cache_manager = cache_manager
 
     def run(
         self,
@@ -145,6 +150,20 @@ class CodeUnderstandingService:
             project_id,
             project.storage_path,
         )
+        cache_key: str | None = None
+        if not include_pipeline and self._cache_manager is not None:
+            content_hash = self._source_content_hash(
+                project_id, source_directory, dependency_run.files
+            )
+            cache_key = CacheKeyBuilder.code_understanding_content(
+                project_id, content_hash
+            )
+            cached = self._cache_manager.get(cache_key)
+            cached_run = self._load_cached_run(cached)
+            if cached_run is not None:
+                logger.info("CACHE HIT stage=code-understanding project_id=%s", project_id)
+                return cached_run
+            logger.info("CACHE MISS stage=code-understanding project_id=%s", project_id)
         run = self._code_understanding_repository.create_run(
             project_id=project_id,
             dependency_run_id=dependency_run_id,
@@ -199,10 +218,26 @@ class CodeUnderstandingService:
                             [item.model_dump(mode="json") for item in context.files],
                         )
                     )
-            return self._code_understanding_repository.complete(
+            completed_run = self._code_understanding_repository.complete(
                 run,
                 stage3_payload,
             )
+            if cache_key is not None and self._cache_manager is not None:
+                stored = self._cache_manager.set(
+                    cache_key,
+                    {
+                        "run_id": str(completed_run.id),
+                        "status": str(completed_run.status),
+                        "result": completed_run.result,
+                    },
+                    ttl=int(CacheTTL.CODE_UNDERSTANDING_CACHE),
+                )
+                if stored:
+                    logger.info(
+                        "CACHE STORE stage=code-understanding project_id=%s",
+                        project_id,
+                    )
+            return completed_run
             # --------------------------------
             # --------------------------------
         except Exception as error:
@@ -223,9 +258,84 @@ class CodeUnderstandingService:
         )
         if self._test_generation_agent is None:
             raise CodeUnderstandingRunNotReadyError("Test generation is not configured")
+        cache_manager = getattr(self, "_cache_manager", None)
+        cache_key = self._generation_cache_key(
+            project_id, code_understanding_run_id, run, stage3_payload
+        ) if cache_manager is not None else None
+        if cache_key is not None:
+            cached = cache_manager.get(cache_key)
+            if self._is_completed_generation(cached):
+                logger.info("CACHE HIT stage=test-generation project_id=%s", project_id)
+                # PostgreSQL remains authoritative even when computation is skipped.
+                self._code_understanding_repository.save_test_generation(run, cached)
+                return cached
+            logger.info("CACHE MISS stage=test-generation project_id=%s", project_id)
         generation = self._test_generation_agent.generate(stage3_payload)
         self._code_understanding_repository.save_test_generation(run, generation)
+        if (
+            cache_key is not None
+            and cache_manager is not None
+            and self._is_completed_generation(generation)
+        ):
+            if cache_manager.set(
+                cache_key,
+                generation,
+                ttl=int(CacheTTL.TEST_GENERATION_CACHE),
+            ):
+                logger.info(
+                    "CACHE STORE stage=test-generation project_id=%s", project_id
+                )
         return generation
+
+    def _generation_cache_key(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+        run: CodeUnderstandingRun,
+        stage3_payload: dict,
+    ) -> str | None:
+        """Build a deterministic Stage 4 key, falling back safely on errors."""
+        try:
+            project = self._project_repository.get_by_id(project_id)
+            dependency_run = self._dependency_repository.get_by_id(
+                run.dependency_run_id
+            )
+            if project is None or dependency_run is None:
+                return None
+            source_directory = self._resolve_source_directory(
+                project_id, project.storage_path
+            )
+            source_hash = self._source_content_hash(
+                project_id, source_directory, dependency_run.files
+            )
+            inputs = {
+                "source_hash": source_hash,
+                "stage3": stage3_payload,
+                "stage3_prompt_version": run.prompt_version,
+                "generation": self._test_generation_agent.cache_fingerprint(),
+            }
+            serialized = json.dumps(
+                inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            generation_hash = hashlib.sha256(serialized).hexdigest()
+            return CacheKeyBuilder.test_generation_content(
+                project_id, code_understanding_run_id, generation_hash
+            )
+        except Exception:
+            logger.exception(
+                "CACHE ERROR stage=test-generation operation=key-build project_id=%s",
+                project_id,
+            )
+            return None
+
+    @staticmethod
+    def _is_completed_generation(value: object) -> bool:
+        """Return whether a value is a complete, cache-eligible generation suite."""
+        return (
+            isinstance(value, dict)
+            and isinstance(value.get("generated_test_cases"), list)
+            and value.get("generation_status", "complete") == "complete"
+        )
 
     def verify_test_cases(
         self,
@@ -258,16 +368,86 @@ class CodeUnderstandingService:
             source_directory=source_directory,
             discovered_files=dependency_run.files,
         )
+        source_files = [item.model_dump(mode="json") for item in context.files]
+        cache_manager = getattr(self, "_cache_manager", None)
+        cache_key = (
+            self._verification_cache_key(
+                project_id,
+                code_understanding_run_id,
+                test_cases,
+                stage3_payload,
+                source_files,
+            )
+            if cache_manager is not None
+            else None
+        )
+        if cache_key is not None:
+            cached = cache_manager.get(cache_key)
+            if self._is_completed_verification(cached):
+                logger.info("CACHE HIT stage=verification project_id=%s", project_id)
+                self._code_understanding_repository.save_test_verification(run, cached)
+                return cached
+            logger.info("CACHE MISS stage=verification project_id=%s", project_id)
         verification = self._test_verification_agent.verify(
-            test_cases,
-            stage3_payload,
-            [item.model_dump(mode="json") for item in context.files],
+            test_cases, stage3_payload, source_files
         )
         self._code_understanding_repository.save_test_verification(
             run,
             verification,
         )
+        if (
+            cache_key is not None
+            and cache_manager is not None
+            and self._is_completed_verification(verification)
+        ):
+            if cache_manager.set(
+                cache_key, verification, ttl=int(CacheTTL.VERIFICATION_CACHE)
+            ):
+                logger.info("CACHE STORE stage=verification project_id=%s", project_id)
         return verification
+
+    def _verification_cache_key(
+        self,
+        project_id: uuid.UUID,
+        verification_run_id: uuid.UUID,
+        test_cases: list[TestCase],
+        stage3_payload: dict,
+        source_files: list[dict],
+    ) -> str | None:
+        """Build a deterministic Stage 5 key, falling back safely on errors."""
+        try:
+            inputs = {
+                "test_suite": [case.model_dump(mode="json") for case in test_cases],
+                "stage3": stage3_payload,
+                "source_files": source_files,
+                "verification": self._test_verification_agent.cache_fingerprint(),
+            }
+            serialized = json.dumps(
+                inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            verification_hash = hashlib.sha256(serialized).hexdigest()
+            return CacheKeyBuilder.verification_content(
+                project_id, verification_run_id, verification_hash
+            )
+        except Exception:
+            logger.exception(
+                "CACHE ERROR stage=verification operation=key-build project_id=%s",
+                project_id,
+            )
+            return None
+
+    @staticmethod
+    def _is_completed_verification(value: object) -> bool:
+        """Return whether verification completed without Partial or Failed cases."""
+        if not isinstance(value, dict) or not isinstance(value.get("results"), list):
+            return False
+        summary = value.get("summary")
+        return (
+            isinstance(summary, dict)
+            and summary.get("partial") == 0
+            and summary.get("failed") == 0
+            and summary.get("verified") == len(value["results"])
+        )
 
     def evaluate_test_quality(
         self,
@@ -325,6 +505,29 @@ class CodeUnderstandingService:
                 "total_after_deduplication": len(test_cases),
             }
             resume_state = (run.result or {}).get("quality_checkpoint")
+            cache_manager = getattr(self, "_cache_manager", None)
+            cache_key = (
+                self._quality_cache_key(
+                    project_id,
+                    code_understanding_run_id,
+                    test_cases,
+                    verification,
+                    stage3_payload,
+                    source_files,
+                )
+                if cache_manager is not None and not resume_state
+                else None
+            )
+            if cache_key is not None:
+                cached = cache_manager.get(cache_key)
+                cached_optimization = self._completed_quality_optimization(cached)
+                if cached_optimization is not None:
+                    logger.info("CACHE HIT stage=quality project_id=%s", project_id)
+                    self._code_understanding_repository.save_quality_optimization(
+                        run, cached_optimization.model_dump(mode="json")
+                    )
+                    return cached_optimization
+                logger.info("CACHE MISS stage=quality project_id=%s", project_id)
             if resume_state:
                 logger.info(
                     "Resuming quality optimization run_id=%s resume_point=%s "
@@ -357,6 +560,17 @@ class CodeUnderstandingService:
             self._code_understanding_repository.save_quality_optimization(
                 run, optimized.model_dump(mode="json")
             )
+            if (
+                cache_key is not None
+                and cache_manager is not None
+                and optimized.processing_status == "completed"
+            ):
+                if cache_manager.set(
+                    cache_key,
+                    optimized.model_dump(mode="json"),
+                    ttl=int(CacheTTL.QUALITY_CACHE),
+                ):
+                    logger.info("CACHE STORE stage=quality project_id=%s", project_id)
             return optimized
         except SQLAlchemyError:
             logger.exception(
@@ -367,6 +581,56 @@ class CodeUnderstandingService:
                 code_understanding_run_id,
             )
             raise
+
+    def _quality_cache_key(
+        self,
+        project_id: uuid.UUID,
+        optimization_run_id: uuid.UUID,
+        test_cases: list[TestCase],
+        verification: dict,
+        stage3_payload: dict,
+        source_files: list[dict],
+    ) -> str | None:
+        """Build a deterministic Stage 6 key, falling back safely on errors."""
+        try:
+            verification_payload = (
+                verification.model_dump(mode="json")
+                if hasattr(verification, "model_dump")
+                else verification
+            )
+            inputs = {
+                "test_suite": [case.model_dump(mode="json") for case in test_cases],
+                "verification": verification_payload,
+                "stage3": stage3_payload,
+                "source_files": source_files,
+                "optimization": self._quality_loop_service.cache_fingerprint(),
+            }
+            serialized = json.dumps(
+                inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            quality_hash = hashlib.sha256(serialized).hexdigest()
+            return CacheKeyBuilder.quality_content(
+                project_id, optimization_run_id, quality_hash
+            )
+        except Exception:
+            logger.exception(
+                "CACHE ERROR stage=quality operation=key-build project_id=%s",
+                project_id,
+            )
+            return None
+
+    @staticmethod
+    def _completed_quality_optimization(
+        value: object,
+    ) -> QualityLoopResult | None:
+        """Validate and return only completed, cache-eligible optimization output."""
+        if not isinstance(value, dict) or value.get("processing_status") != "completed":
+            return None
+        try:
+            return QualityLoopResult.model_validate(value)
+        except Exception:
+            logger.exception("CACHE ERROR stage=quality operation=deserialize")
+            return None
 
     def _load_source_files(
         self, project_id: uuid.UUID, run: CodeUnderstandingRun
@@ -462,6 +726,48 @@ class CodeUnderstandingService:
         if not source_directory.is_dir():
             raise InvalidSourcePathError("Project source directory does not exist")
         return source_directory
+
+    def _load_cached_run(self, cached: object) -> CodeUnderstandingRun | None:
+        """Resolve a valid cached artifact to its authoritative database run."""
+        if not isinstance(cached, dict) or not isinstance(cached.get("run_id"), str):
+            return None
+        try:
+            run_id = uuid.UUID(cached["run_id"])
+        except ValueError:
+            return None
+        run = self._code_understanding_repository.get_by_id(run_id)
+        if run is None or run.status != "completed" or run.result is None:
+            return None
+        return run
+
+    def _source_content_hash(
+        self,
+        project_id: uuid.UUID,
+        source_directory: Path,
+        discovered_files: list,
+    ) -> str:
+        """Hash discovered source paths and complete file bytes deterministically."""
+        digest = hashlib.sha256()
+        digest.update(b"code-understanding-content-v1\0")
+        for discovered_file in sorted(discovered_files, key=lambda item: item.path):
+            try:
+                file_path = self._storage_service.resolve_project_path(
+                    project_id, discovered_file.path
+                )
+            except ValueError as error:
+                raise InvalidSourcePathError(str(error)) from error
+            if not file_path.is_relative_to(source_directory) or not file_path.is_file():
+                raise InvalidSourcePathError(
+                    "Discovered file is missing or outside managed project storage"
+                )
+            relative_path = file_path.relative_to(source_directory).as_posix()
+            digest.update(relative_path.encode("utf-8"))
+            digest.update(b"\0")
+            with file_path.open("rb") as source_file:
+                for chunk in iter(lambda: source_file.read(64 * 1024), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+        return digest.hexdigest()
 
     def _build_context(
         self,

@@ -28,6 +28,7 @@ from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingService,
 )
 from app.services.quality_loop_service import QualityLoopService
+from app.infrastructure.redis import CacheManager, get_cache_manager
 
 
 def get_code_understanding_repository(
@@ -114,6 +115,7 @@ CodeUnderstandingAgentDependency = Annotated[
 
 def get_test_generation_agent() -> TestGenerationAgent:
     return TestGenerationAgent(
+        model_name=settings.groq_model,
         client=_get_structured_output_client(
             max_completion_tokens=settings.test_generation_max_completion_tokens
         ),
@@ -132,6 +134,7 @@ TestGenerationAgentDependency = Annotated[
 def get_test_verification_agent() -> TestVerificationAgent:
     return TestVerificationAgent(
         client=_get_structured_output_client(),
+        model_name=settings.groq_model,
         max_provider_attempts=1,
         retry_base_delay=settings.test_verification_retry_base_delay,
         max_retry_delay=settings.test_verification_max_retry_delay,
@@ -146,7 +149,9 @@ TestVerificationAgentDependency = Annotated[
 
 
 def get_test_quality_evaluation_agent() -> TestQualityEvaluationAgent:
-    return TestQualityEvaluationAgent(client=_get_structured_output_client())
+    return TestQualityEvaluationAgent(
+        client=_get_structured_output_client(), model_name=settings.groq_model
+    )
 
 
 TestQualityEvaluationAgentDependency = Annotated[
@@ -186,6 +191,7 @@ def get_code_understanding_service(
     test_verification_agent: TestVerificationAgentDependency,
     quality_evaluation_agent: TestQualityEvaluationAgentDependency,
     quality_loop_service: QualityLoopServiceDependency,
+    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
 ) -> CodeUnderstandingService:
     return CodeUnderstandingService(
         project_repository=project_repository,
@@ -201,6 +207,7 @@ def get_code_understanding_service(
         quality_evaluation_agent=quality_evaluation_agent,
         quality_loop_service=quality_loop_service,
         quality_threshold=settings.test_quality_threshold,
+        cache_manager=cache_manager,
     )
 
 

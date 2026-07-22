@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -20,6 +21,16 @@ from app.schemas.test_quality import (
 from app.schemas.test_verification import TestVerificationResult, VerificationStatus
 from app.agents.test_generation.coverage_analyzer import CoverageAnalyzer
 
+QUALITY_EVALUATION_PROMPT_VERSION = "1.0.0"
+QUALITY_EVALUATION_SYSTEM_PROMPT = (
+    "Evaluate this test suite for coverage, correctness, traceability, "
+    "completeness, boundary coverage, negative testing, security, "
+    "maintainability, and duplicate quality. Performance is outside this static "
+    "pipeline and must not be scored or recommended. Return actionable structured "
+    "feedback and identify only cases that need improvement or replacement."
+)
+QUALITY_SCORING_VERSION = "1.0.0"
+
 
 class TestQualityEvaluationError(RuntimeError):
     """Raised when Stage 6 inputs cannot be evaluated."""
@@ -32,8 +43,33 @@ class StructuredQualityClient(Protocol):
 
 
 class TestQualityEvaluationAgent:
-    def __init__(self, *, client: StructuredQualityClient | None = None) -> None:
+    def __init__(
+        self, *, client: StructuredQualityClient | None = None,
+        model_name: str = "unknown",
+    ) -> None:
         self._client = client
+        self._model_name = model_name
+
+    def cache_fingerprint(self) -> dict[str, Any]:
+        """Return prompt, model, and deterministic scoring configuration.
+
+        Returns:
+            JSON-compatible values affecting quality evaluation output.
+        """
+        return {
+            "prompt_version": QUALITY_EVALUATION_PROMPT_VERSION,
+            "prompt_hash": hashlib.sha256(
+                QUALITY_EVALUATION_SYSTEM_PROMPT.encode("utf-8")
+            ).hexdigest(),
+            "model_name": self._model_name,
+            "scoring_version": QUALITY_SCORING_VERSION,
+            "scored_dimensions": [
+                "coverage", "correctness", "traceability", "completeness",
+                "duplicate_quality", "maintainability", "category_coverage",
+                "boundary_coverage", "negative_testing", "security",
+            ],
+            "performance_weight": 0,
+        }
 
     def evaluate(
         self,
@@ -51,14 +87,7 @@ class TestQualityEvaluationAgent:
         if self._client is not None:
             try:
                 response = self._client.generate_structured(
-                    system_prompt=(
-                        "Evaluate this test suite for coverage, correctness, traceability, "
-                        "completeness, boundary coverage, negative testing, security, "
-                        "maintainability, and duplicate quality. Performance is outside "
-                        "this static pipeline and must not be scored or recommended. "
-                        "Return actionable structured feedback and identify only cases that "
-                        "need improvement or replacement."
-                    ),
+                    system_prompt=QUALITY_EVALUATION_SYSTEM_PROMPT,
                     user_prompt=json.dumps(
                         {
                             "test_cases": [

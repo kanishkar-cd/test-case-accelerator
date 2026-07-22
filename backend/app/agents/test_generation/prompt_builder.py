@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 class PromptBuilder:
@@ -32,3 +33,12 @@ class PromptBuilder:
         if "stage3_context" not in payload:
             payload = {"stage3_context": stage3_payload}
         return self.template.render(payload=payload, categories=categories)
+
+    def cache_fingerprint(self) -> str:
+        """Return a digest of the active generation prompt template.
+
+        Returns:
+            SHA-256 digest that changes whenever prompt source changes.
+        """
+        source, _, _ = self.env.loader.get_source(self.env, self.template.name)
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()

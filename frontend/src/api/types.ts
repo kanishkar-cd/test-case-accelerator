@@ -106,3 +106,53 @@ export interface QualityLoop {
   resume_point?: string
   final_exit_reason?: string
 }
+
+export type RuntimeValidationStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'timed_out' | 'cancelled'
+export type RuntimeTestStatus = 'Passed' | 'Failed' | 'Skipped' | 'NotExecutable'
+
+export interface RuntimeValidationRun {
+  run_id: string
+  project_id: string
+  source_stage_run_id: string
+  status: RuntimeValidationStatus
+  execution_mode: string
+  base_url: string
+  duration_ms: number | null
+  summary: RuntimeValidationSummary | null
+  error_message: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface RuntimeValidationSummary {
+  passed: number
+  failed: number
+  skipped: number
+  not_executable: number
+  total: number
+  pass_rate: number
+}
+
+export interface RuntimeExecutionResult {
+  test_case_id: string
+  runtime_status: RuntimeTestStatus
+  expected_result: Record<string, unknown> | null
+  actual_result: Record<string, unknown> | null
+  assertion_failure: string | null
+  logs: string | null
+  execution_time_ms: number
+}
+
+export interface RuntimeValidationReport {
+  run_id: string
+  project_id: string
+  source_stage_run_id: string
+  status: RuntimeValidationStatus
+  summary: RuntimeValidationSummary
+  pass_rate: number
+  duration_ms: number
+  failed_tests: string[]
+  skipped_tests: string[]
+  results: RuntimeExecutionResult[]
+}

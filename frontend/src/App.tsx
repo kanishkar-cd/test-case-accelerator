@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
 import { Dashboard, HistoryPage, ProcessingPage, ProjectRedirect, Projects, ReportsPage, SettingsPage, TestCasesPage } from './pages/pages'
 import { AppStateProvider } from './state/app-state'
+import { RuntimeValidationPage } from './pages/RuntimeValidationPage'
 
 export default function App() {
   return <BrowserRouter><AppStateProvider><Routes><Route element={<AppShell />}>
@@ -9,6 +10,7 @@ export default function App() {
     <Route path="projects" element={<Projects />} />
     <Route path="projects/:id" element={<ProjectRedirect />} />
     <Route path="processing/:id" element={<ProcessingPage />} />
+    <Route path="runtime-validation/:id" element={<RuntimeValidationPage />} />
     <Route path="test-cases" element={<TestCasesPage />} />
     <Route path="reports" element={<ReportsPage />} />
     <Route path="history" element={<HistoryPage />} />
