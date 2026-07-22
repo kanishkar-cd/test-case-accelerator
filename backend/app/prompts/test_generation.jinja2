@@ -6,7 +6,7 @@ Return one JSON object with exactly this shape:
 {"test_cases": [{"id": "TC-001", "title": "...", "description": "...", "category": "functional", "priority": "medium", "severity": "minor", "preconditions": [], "steps": ["..."], "expected_results": ["..."], "requirement_ids": [], "business_rule_ids": [], "traceability": {"source_files": ["..."], "symbols": ["..."], "api_routes": [], "business_rules": [], "execution_flows": []}}]}
 
 Populate traceability from the supplied code-understanding result only. Map each test to relevant source files, symbols, API routes, business rules, and execution flows.
-Valid category values are: functional, negative, boundary, edge_case, security, performance, validation, integration, regression.
+Valid category values are: positive, negative, boundary, security, exception/integration.
 Valid priority values are: critical, high, medium, low.
 Valid severity values are: blocker, critical, major, minor, trivial.
 Every test case must contain id, title, description, category, priority, severity, preconditions, steps, expected_results, requirement_ids, business_rule_ids, and traceability. Return only the JSON object. Do not add markdown, code fences, comments, or explanatory text.

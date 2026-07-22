@@ -15,15 +15,11 @@ class CategoryEngine:
     """
 
     _keyword_map: Dict[Category, List[str]] = {
-        Category.FUNCTIONAL: ["create", "read", "update", "delete", "get", "list"],
+        Category.SECURITY: ["auth", "permission", "unauthorized", "secure", "token"],
         Category.NEGATIVE: ["error", "exception", "fail", "invalid"],
-        Category.BOUNDARY: ["limit", "boundary", "max", "min"],
-        Category.EDGE_CASE: ["edge", "rare", "unusual"],
-        Category.SECURITY: ["auth", "permission", "unauthorized", "secure"],
-        Category.PERFORMANCE: ["slow", "benchmark", "performance", "load"],
-        Category.VALIDATION: ["validate", "schema", "format"],
-        Category.INTEGRATION: ["integration", "external", "service"],
-        Category.REGRESSION: ["regression", "previous", "old"],
+        Category.BOUNDARY: ["limit", "boundary", "max", "min", "edge", "empty", "overflow"],
+        Category.EXCEPTION_INTEGRATION: ["exception", "integration", "external", "service", "dependency"],
+        Category.POSITIVE: ["create", "read", "update", "delete", "get", "list", "valid", "success"],
     }
 
     def classify(self, test_cases: List[TestCase]) -> List[Category]:
@@ -35,7 +31,7 @@ class CategoryEngine:
         """
         categories: List[Category] = []
         for case in test_cases:
-            title_lower = case.title.lower()
+            title_lower = f"{case.title} {case.description}".lower()
             matched = False
             for cat, keywords in self._keyword_map.items():
                 if any(keyword in title_lower for keyword in keywords):
@@ -44,6 +40,12 @@ class CategoryEngine:
                     logger.debug("Classified test case %s as %s", case.id, cat.name)
                     break
             if not matched:
-                categories.append(Category.FUNCTIONAL)
-                logger.debug("Defaulted test case %s to FUNCTIONAL", case.id)
+                categories.append(Category.POSITIVE)
+                logger.debug("Defaulted test case %s to POSITIVE", case.id)
         return categories
+
+    def assign(self, test_cases: List[TestCase]) -> List[TestCase]:
+        return [
+            case.model_copy(update={"category": category})
+            for case, category in zip(test_cases, self.classify(test_cases), strict=True)
+        ]

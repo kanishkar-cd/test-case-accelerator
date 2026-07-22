@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     test_verification_max_provider_attempts: int = Field(default=3, ge=1, le=5)
     test_verification_retry_base_delay: float = Field(default=0.25, ge=0)
     test_verification_max_retry_delay: float = Field(default=2.0, ge=0)
+    test_verification_rule_confidence_threshold: float = Field(
+        default=0.8, ge=0, le=1
+    )
     test_quality_threshold: float = Field(default=80.0, ge=0, le=100)
     test_quality_max_iterations: int = Field(default=3, ge=1, le=10)
     test_quality_minimum_improvement_delta: float = Field(

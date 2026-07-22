@@ -1,7 +1,7 @@
 import logging
 from typing import List, Dict
 
-from ...schemas.enums import Priority, Severity
+from ...schemas.enums import Category, Priority, Severity
 from ...schemas.test_case import TestCase
 
 logger = logging.getLogger(__name__)
@@ -15,12 +15,7 @@ class PriorityEngine:
     breaking the public interface.
     """
 
-    _priority_map: Dict[Priority, List[str]] = {
-        Priority.CRITICAL: ["critical", "must", "must not", "security", "authentication"],
-        Priority.HIGH: ["high", "important", "mandatory"],
-        Priority.MEDIUM: ["medium", "should", "recommended"],
-        Priority.LOW: ["low", "optional", "nice to have"],
-    }
+    _risk_keywords = ("data loss", "payment", "authorization", "authentication", "credential", "privacy")
 
     _severity_map: Dict[Severity, List[str]] = {
         Severity.BLOCKER: ["crash", "data loss", "security breach"],
@@ -40,9 +35,19 @@ class PriorityEngine:
         updated_cases: List[TestCase] = []
         for case in test_cases:
             title_desc = f"{case.title} {case.description}".lower()
-            priority = self._select_enum(title_desc, self._priority_map, case.priority)
+            if any(keyword in title_desc for keyword in self._risk_keywords):
+                priority, rule = Priority.CRITICAL, "business-risk: critical data/security operation"
+            elif case.category == Category.SECURITY:
+                priority, rule = Priority.CRITICAL, "category: security"
+            elif case.category in {Category.NEGATIVE, Category.EXCEPTION_INTEGRATION}:
+                priority, rule = Priority.HIGH, f"category: {case.category.value}"
+            elif case.category == Category.BOUNDARY:
+                priority, rule = Priority.MEDIUM, "category: boundary"
+            else:
+                priority, rule = Priority.MEDIUM, "category: positive"
             severity = self._select_enum(title_desc, self._severity_map, case.severity)
-            updated_case = case.model_copy(update={"priority": priority, "severity": severity})
+            traceability = {**(case.traceability or {}), "priority_rule": rule}
+            updated_case = case.model_copy(update={"priority": priority, "severity": severity, "traceability": traceability})
             logger.debug(
                 "Assigned priority %s and severity %s to test case %s",
                 priority.name,

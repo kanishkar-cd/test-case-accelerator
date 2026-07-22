@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BarChart3, Braces, ChevronDown, CircleUserRound, Clock3, FileCheck2, FolderKanban, LayoutDashboard, Menu, Moon, PanelLeftClose, PanelLeftOpen, Settings, Sun, X } from 'lucide-react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
-import { api } from '../api/client'
 import { useAppState } from '../state/app-state'
 import { UploadModal } from './UploadModal'
 
@@ -20,7 +19,7 @@ export function AppShell() {
   const [mobile, setMobile] = useState(false)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebarCollapsed') === 'true')
   const [dark, setDark] = useState(() => localStorage.getItem('theme') === 'dark')
-  useEffect(() => { api.projects(0, 100).then((response) => state.setProjects(response.items)).catch(() => undefined) }, [])
+  useEffect(() => { void state.refreshProjects().catch(() => undefined) }, [])
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; localStorage.setItem('theme', dark ? 'dark' : 'light') }, [dark])
   const toggleCollapsed = () => { setCollapsed((value) => { localStorage.setItem('sidebarCollapsed', String(!value)); return !value }) }
 

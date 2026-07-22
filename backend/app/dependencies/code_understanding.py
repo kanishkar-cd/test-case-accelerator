@@ -107,6 +107,7 @@ def get_test_verification_agent() -> TestVerificationAgent:
         max_provider_attempts=1,
         retry_base_delay=settings.test_verification_retry_base_delay,
         max_retry_delay=settings.test_verification_max_retry_delay,
+        rule_confidence_threshold=settings.test_verification_rule_confidence_threshold,
     )
 
 

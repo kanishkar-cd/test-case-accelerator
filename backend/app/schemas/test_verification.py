@@ -11,6 +11,11 @@ class VerificationStatus(StrEnum):
     FAILED = "Failed"
 
 
+class VerificationPath(StrEnum):
+    RULE_BASED = "Rule-Based"
+    RULE_AND_LLM = "Rule+LLM"
+
+
 class VerificationEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -35,6 +40,7 @@ class TestCaseVerification(BaseModel):
     test_case_id: str
     status: VerificationStatus
     confidence: float = Field(ge=0.0, le=1.0)
+    verification_path: VerificationPath = VerificationPath.RULE_BASED
     evidence: list[VerificationEvidence] = Field(default_factory=list)
     findings: list[VerificationFinding] = Field(default_factory=list)
 

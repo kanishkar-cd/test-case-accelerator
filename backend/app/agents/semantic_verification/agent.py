@@ -17,6 +17,7 @@ from app.schemas.test_verification import (
     TestCaseVerification,
     TestVerificationResult,
     VerificationFinding,
+    VerificationPath,
     VerificationStatus,
     VerificationSummary,
 )
@@ -49,17 +50,21 @@ class TestVerificationAgent:
         max_provider_attempts: int = 3,
         retry_base_delay: float = 0.25,
         max_retry_delay: float = 2.0,
+        rule_confidence_threshold: float = 0.8,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if max_provider_attempts < 1:
             raise ValueError("max_provider_attempts must be at least 1")
         if retry_base_delay < 0 or max_retry_delay < 0:
             raise ValueError("Retry delays cannot be negative")
+        if not 0 <= rule_confidence_threshold <= 1:
+            raise ValueError("rule_confidence_threshold must be between 0 and 1")
         self._client = client
         self._rule_engine = rule_engine or VerificationRuleEngine()
         self._max_provider_attempts = max_provider_attempts
         self._retry_base_delay = retry_base_delay
         self._max_retry_delay = max_retry_delay
+        self._rule_confidence_threshold = rule_confidence_threshold
         self._sleep = sleep
 
     def verify(
@@ -76,14 +81,25 @@ class TestVerificationAgent:
             ) from error
 
         rule_results = self._rule_engine.verify(cases, stage3_payload, source_files)
-        llm_results = self._verify_with_llm(
-            cases, stage3_payload, source_files, rule_results
-        )
-        merged = (
-            self._provider_fallback(rule_results)
-            if llm_results is None
-            else self._merge(rule_results, llm_results)
-        )
+        low_ids = {
+            item.test_case_id
+            for item in rule_results
+            if item.confidence < self._rule_confidence_threshold
+        }
+        low_cases = [case for case in cases if case.id in low_ids]
+        low_rules = [item for item in rule_results if item.test_case_id in low_ids]
+        resolved = {item.test_case_id: item for item in rule_results if item.test_case_id not in low_ids}
+        if low_cases:
+            llm_results = self._verify_with_llm(
+                low_cases, stage3_payload, source_files, low_rules
+            )
+            reviewed = (
+                self._provider_fallback(low_rules)
+                if llm_results is None
+                else self._merge(low_rules, llm_results)
+            )
+            resolved.update({item.test_case_id: item for item in reviewed})
+        merged = [resolved[case.id] for case in cases]
         summary = VerificationSummary(
             verified=sum(item.status == VerificationStatus.VERIFIED for item in merged),
             partial=sum(item.status == VerificationStatus.PARTIAL for item in merged),
@@ -103,7 +119,7 @@ class TestVerificationAgent:
         rule_results: list[TestCaseVerification],
     ) -> list[TestCaseVerification] | None:
         if self._client is None:
-            return []
+            return None
         prompt = json.dumps(
             {
                 "test_cases": [case.model_dump(mode="json") for case in cases],
@@ -204,6 +220,7 @@ class TestVerificationAgent:
                         ),
                         "confidence": min(rule.confidence, 0.5),
                         "findings": findings,
+                        "verification_path": VerificationPath.RULE_AND_LLM,
                     }
                 )
             )
@@ -254,6 +271,7 @@ class TestVerificationAgent:
                     test_case_id=rule.test_case_id,
                     status=status,
                     confidence=round((rule.confidence + llm.confidence) / 2, 3),
+                    verification_path=VerificationPath.RULE_AND_LLM,
                     evidence=evidence,
                     findings=findings,
                 )

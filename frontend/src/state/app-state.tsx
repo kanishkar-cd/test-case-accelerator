@@ -12,20 +12,32 @@ export interface Artifacts {
 
 export type UploadMode = 'zip' | 'github'
 export type JobStatus = 'running' | 'complete' | 'failed'
+export interface JobActivity {
+  id: string
+  label: string
+  detail: string
+  at: Date
+  status: 'complete' | 'active' | 'failed'
+}
 export interface PipelineJob {
   projectId: string
   projectName: string
   stage: string
   progress: number
   status: JobStatus
+  estimatedTime: string
+  iteration: number
+  timeline: JobActivity[]
   error?: string
 }
 
 interface Activity { id: string; label: string; detail: string; at: Date }
 interface AppState {
   projects: Project[]; setProjects: (value: Project[]) => void
+  refreshProjects: () => Promise<void>; removeProject: (id: string) => void
   activeProjectId: string; setActiveProjectId: (value: string) => void
   artifacts: Artifacts; setArtifacts: (value: Artifacts | ((current: Artifacts) => Artifacts)) => void
+  artifactsLoading: boolean
   activities: Activity[]; record: (label: string, detail: string) => void
   uploadMode: UploadMode | null; openUpload: (mode: UploadMode) => void; closeUpload: () => void
   jobs: Record<string, PipelineJob>; startPipeline: (project: Project) => void
@@ -37,10 +49,27 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [projects, setProjects] = useState<Project[]>([])
   const [activeProjectId, setActiveProjectIdState] = useState('')
   const [artifactsByProject, setArtifactsByProject] = useState<Record<string, Artifacts>>({})
+  const [artifactsLoading, setArtifactsLoading] = useState(false)
   const [activities, setActivities] = useState<Activity[]>([])
   const [uploadMode, setUploadMode] = useState<UploadMode | null>(null)
   const [jobs, setJobs] = useState<Record<string, PipelineJob>>({})
   const artifacts = artifactsByProject[activeProjectId] ?? {}
+  const refreshProjects = async () => {
+    const response = await api.projects(0, 100)
+    setProjects(response.items)
+  }
+  const removeProject = (id: string) => {
+    setProjects(projects.filter((project) => project.id !== id))
+    setArtifactsByProject((items) => {
+      const next = { ...items }
+      delete next[id]
+      return next
+    })
+    if (activeProjectId === id) {
+      setActiveProjectIdState('')
+      sessionStorage.removeItem('activeProjectId')
+    }
+  }
 
   const setActiveProjectId = (value: string) => {
     setActiveProjectIdState(value)
@@ -64,6 +93,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       [projectId]: { ...current[projectId], ...update },
     }))
   }
+  const addJobActivity = (
+    projectId: string,
+    label: string,
+    detail: string,
+    status: JobActivity['status'] = 'complete',
+  ) => {
+    setJobs((current) => ({
+      ...current,
+      [projectId]: {
+        ...current[projectId],
+        timeline: [
+          ...(current[projectId]?.timeline ?? []),
+          { id: crypto.randomUUID(), label, detail, at: new Date(), status },
+        ],
+      },
+    }))
+  }
 
   const startPipeline = (project: Project) => {
     const projectId = project.id
@@ -76,33 +122,47 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         stage: 'Preparing analysis',
         progress: 8,
         status: 'running',
+        estimatedTime: 'About 3–5 min',
+        iteration: 0,
+        timeline: [{
+          id: crypto.randomUUID(),
+          label: 'Project received',
+          detail: 'Source is secure and ready for AI analysis.',
+          at: new Date(),
+          status: 'complete',
+        }],
       },
     }))
     record('Analysis started', project.name)
 
     void (async () => {
       try {
-        updateJob(projectId, { stage: 'Analyzing dependencies', progress: 18 })
+        updateJob(projectId, { stage: 'Mapping your project structure', progress: 18 })
         const dependencyStart = await api.dependency(projectId)
         const dependency = await api.dependencyRun(dependencyStart.run_id)
         setProjectArtifacts(projectId, { dependency })
+        addJobActivity(projectId, 'Project mapped', `${dependency.files.length} source files prepared for analysis.`)
 
-        updateJob(projectId, { stage: 'Understanding your code', progress: 36 })
+        updateJob(projectId, { stage: 'Understanding architecture and behavior', progress: 36, estimatedTime: 'About 2–4 min' })
         const understanding = await api.understand(projectId, dependency.run_id)
         setProjectArtifacts(projectId, { dependency, understanding })
+        addJobActivity(projectId, 'Code intelligence ready', understanding.result?.project_summary ?? 'Architecture and behavior were analyzed.')
 
-        updateJob(projectId, { stage: 'Generating test cases', progress: 54 })
+        updateJob(projectId, { stage: 'Designing high-value test scenarios', progress: 54, estimatedTime: 'About 2 min' })
         const generation = await api.generate(projectId, understanding.run_id)
         setProjectArtifacts(projectId, { dependency, understanding, generation })
+        addJobActivity(projectId, 'Test suite drafted', `${generation.total_after_deduplication} unique test cases generated.`)
 
-        updateJob(projectId, { stage: 'Verifying test coverage', progress: 70 })
+        updateJob(projectId, { stage: 'Validating tests against your code', progress: 70, estimatedTime: 'About 1–2 min' })
         const verification = await api.verify(projectId, understanding.run_id, generation.generated_test_cases)
         setProjectArtifacts(projectId, { dependency, understanding, generation, verification })
+        addJobActivity(projectId, 'Evidence checked', `${verification.summary.verified} tests verified against source evidence.`)
 
-        updateJob(projectId, { stage: 'Optimizing quality', progress: 84 })
+        updateJob(projectId, { stage: 'Improving weak coverage automatically', progress: 84, estimatedTime: 'Under a minute', iteration: 1 })
         const quality = await api.optimize(projectId, understanding.run_id, generation.generated_test_cases, verification)
+        addJobActivity(projectId, 'Quality target evaluated', `${quality.iterations} optimization iteration${quality.iterations === 1 ? '' : 's'} completed.`)
 
-        updateJob(projectId, { stage: 'Saving final results', progress: 96 })
+        updateJob(projectId, { stage: 'Preparing your final workspace', progress: 96, estimatedTime: 'A few seconds', iteration: quality.iterations })
         const finalArtifacts: Artifacts = {
           dependency,
           understanding,
@@ -111,10 +171,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           quality,
         }
         setProjectArtifacts(projectId, finalArtifacts)
-        updateJob(projectId, { stage: 'Analysis complete', progress: 100, status: 'complete' })
+        addJobActivity(projectId, 'Workspace ready', `Final quality score: ${quality.final_score}%.`)
+        updateJob(projectId, { stage: 'Analysis complete', progress: 100, status: 'complete', estimatedTime: 'Complete' })
         record('Analysis completed', `${project.name} reached a quality score of ${quality.final_score}%`)
       } catch (reason) {
         const message = reason instanceof Error ? reason.message : 'Analysis could not be completed'
+        addJobActivity(projectId, 'Analysis paused', message, 'failed')
         updateJob(projectId, { stage: 'Analysis stopped', status: 'failed', error: message })
         record('Analysis failed', `${project.name}: ${message}`)
       }
@@ -125,6 +187,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (!activeProjectId) return
     const projectId = activeProjectId
     let cancelled = false
+    setArtifactsLoading(true)
     api.pipelineState(projectId).then((state) => {
       if (cancelled) return
       setProjectArtifacts(projectId, {
@@ -134,15 +197,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         verification: state.verification ?? undefined,
         quality: state.quality ?? undefined,
       })
-    }).catch(() => undefined)
+    }).catch(() => undefined).finally(() => { if (!cancelled) setArtifactsLoading(false) })
     return () => { cancelled = true }
   }, [activeProjectId])
 
   const value = useMemo(() => ({
-    projects, setProjects, activeProjectId, setActiveProjectId, artifacts, setArtifacts,
+    projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading,
     activities, record, uploadMode, openUpload: setUploadMode,
     closeUpload: () => setUploadMode(null), jobs, startPipeline,
-  }), [projects, activeProjectId, artifacts, activities, uploadMode, jobs])
+  }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }
 

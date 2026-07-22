@@ -119,7 +119,10 @@ class TestGenerationAgent:
         self, stage3_payload: dict[str, Any], categories: list[str] | None = None
     ) -> dict[str, Any]:
         requested = (
-            [category.value for category in Category]
+            [category.value for category in (
+                Category.POSITIVE, Category.NEGATIVE, Category.BOUNDARY,
+                Category.SECURITY, Category.EXCEPTION_INTEGRATION,
+            )]
             if categories is None
             else categories
         )
@@ -128,6 +131,13 @@ class TestGenerationAgent:
             requested = stage3_payload["regeneration_plan"].get(
                 "missing_categories", []
             )
+        legacy_categories = {
+            "functional": "positive", "regression": "positive",
+            "performance": "boundary", "edge_case": "boundary",
+            "validation": "negative", "integration": "exception/integration",
+            "exception": "exception/integration",
+        }
+        requested = [legacy_categories.get(item, item) for item in requested]
         context_fields = (
             REGENERATION_CONTEXT_FIELDS
             if is_regeneration
@@ -171,8 +181,8 @@ class TestGenerationAgent:
         generated = self._lifecycle_detector.filter_supported(
             generated, lifecycle_behaviors
         )
-        self._category_engine.classify(generated)  # Advisory; preserve case.category.
-        prioritized = self._priority_engine.assign(generated)
+        categorized = self._category_engine.assign(generated)
+        prioritized = self._priority_engine.assign(categorized)
         unique = self._deduplicator.deduplicate(prioritized)
         traced = self._traceability_mapper.map(unique, stage3_payload)
         return {

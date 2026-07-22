@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { ArrowRight, BarChart3, CheckCircle2, Clock3, Download, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Search, ShieldCheck, TestTube2, Upload } from 'lucide-react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
+import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clock3, Code2, Download, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import type { TestCase } from '../api/types'
@@ -7,7 +7,26 @@ import { Badge, Button, Empty, ErrorNotice, Loading, MetricCard, PageHeader, Sec
 import { useAppState } from '../state/app-state'
 
 const tone = (status?: string) => status === 'Verified' || status === 'READY' || status === 'complete' ? 'success' : status === 'Failed' || status === 'FAILED' || status === 'failed' ? 'danger' : status === 'Partial' || status === 'PROCESSING' ? 'warning' : 'info'
-const pipelineStages = ['Project added', 'Dependencies analyzed', 'Code understood', 'Tests generated', 'Tests verified', 'Quality optimized', 'Results saved']
+
+function testGroup(test: TestCase) {
+  const traceability = test.traceability
+  for (const key of ['module', 'feature', 'component']) {
+    const value = traceability?.[key]
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return test.category
+}
+
+function confidenceLabel(value?: number) {
+  if (value == null) return { label: 'Pending review', tone: 'neutral' as const, level: 0 }
+  if (value >= 0.85) return { label: 'Strong confidence', tone: 'success' as const, level: 3 }
+  if (value >= 0.65) return { label: 'Good confidence', tone: 'info' as const, level: 2 }
+  return { label: 'Needs review', tone: 'warning' as const, level: 1 }
+}
+
+function ResultSkeleton() {
+  return <div className="skeleton-grid" aria-label="Loading saved results">{[0, 1, 2].map((item) => <div className="skeleton-card" key={item}><i /><span /><span /></div>)}</div>
+}
 
 function download(name: string, data: unknown) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
@@ -27,6 +46,7 @@ function ActiveProjectGate({ children }: { children: ReactNode }) {
 
 export function Dashboard() {
   const state = useAppState()
+  const navigate = useNavigate()
   return <div className="landing-page">
     <div className="landing-content">
       <div className="eyebrow"><ShieldCheck size={16} /> AI-assisted test design</div>
@@ -37,6 +57,7 @@ export function Dashboard() {
         <button className="source-action" onClick={() => state.openUpload('github')}><span><GitBranch size={24} /></span><div><strong>Import from GitHub</strong><small>Analyze a public repository</small></div><ArrowRight size={20} /></button>
       </div>
       <div className="landing-assurance"><CheckCircle2 size={16} /><span>Automatic verification</span><CheckCircle2 size={16} /><span>Quality-driven regeneration</span><CheckCircle2 size={16} /><span>Saved results</span></div>
+      {state.projects.length > 0 && <div className="recent-projects"><div className="recent-heading"><span>Recent projects</span><small>Select a project to reopen its saved workspace</small></div><div className="recent-project-grid">{state.projects.slice(0, 3).map((project) => <button key={project.id} onClick={() => { state.setActiveProjectId(project.id); navigate('/test-cases') }}><span className="recent-project-icon">{project.source_type === 'GITHUB' ? <GitBranch size={18} /> : <FileArchive size={18} />}</span><div><strong>{project.name}</strong><small>{new Date(project.updated_at).toLocaleDateString()}</small></div><Badge tone={tone(project.status)}>{project.status}</Badge></button>)}</div></div>}
     </div>
   </div>
 }
@@ -45,12 +66,28 @@ export function Projects() {
   const state = useAppState()
   const navigate = useNavigate()
   const [query, setQuery] = useState('')
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const filtered = state.projects.filter((project) => project.name.toLowerCase().includes(query.toLowerCase()))
   const selectProject = (id: string) => { state.setActiveProjectId(id); navigate('/test-cases') }
+  const projectToDelete = state.projects.find((project) => project.id === pendingDelete)
+  const confirmDelete = async () => {
+    if (!pendingDelete) return
+    setDeleting(true); setDeleteError('')
+    try {
+      await api.deleteProject(pendingDelete)
+      state.removeProject(pendingDelete)
+      setPendingDelete(null)
+      await state.refreshProjects()
+    } catch (reason) {
+      setDeleteError(reason instanceof Error ? reason.message : 'The project could not be deleted.')
+    } finally { setDeleting(false) }
+  }
   return <div className="page"><PageHeader title="Projects" subtitle="Browse previous projects and reopen their saved test results." action={<div className="header-actions"><Button variant="secondary" onClick={() => state.openUpload('github')}><GitBranch size={16} /> Import GitHub</Button><Button onClick={() => state.openUpload('zip')}><Upload size={16} /> Upload ZIP</Button></div>} />
-    <div className="table-card"><div className="table-tools"><div className="search-field"><Search size={17} /><input aria-label="Search projects" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search projects" /></div><span>{filtered.length} projects</span></div>
-      {filtered.length ? <div className="table-scroll"><table><thead><tr><th>Project</th><th>Source</th><th>Status</th><th>Last updated</th><th /></tr></thead><tbody>{filtered.map((project) => <tr key={project.id} className="clickable-row" onClick={() => selectProject(project.id)}><td><strong>{project.name}</strong><small>{project.description || 'No description'}</small></td><td><span className="source-type">{project.source_type === 'GITHUB' ? <GitBranch size={15} /> : <FileArchive size={15} />}{project.source_type === 'GITHUB' ? 'GitHub' : 'ZIP archive'}</span></td><td><Badge tone={tone(project.status)}>{project.status}</Badge></td><td>{new Date(project.updated_at).toLocaleString()}</td><td><ArrowRight size={17} /></td></tr>)}</tbody></table></div> : <Empty title="No projects found" detail={query ? 'Try a different search.' : 'Upload a ZIP or import a GitHub repository to get started.'} />}
-    </div>
+    <div className="project-toolbar"><div className="search-field"><Search size={17} /><input aria-label="Search projects" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search projects" /></div><span>{filtered.length} project{filtered.length === 1 ? '' : 's'}</span></div>
+    {filtered.length ? <div className="project-card-grid">{filtered.map((project) => <article className="project-card" key={project.id}><button className="project-card-open" onClick={() => selectProject(project.id)}><div className="project-card-head"><span>{project.source_type === 'GITHUB' ? <GitBranch size={20} /> : <FileArchive size={20} />}</span><Badge tone={tone(project.status)}>{project.status}</Badge></div><h2>{project.name}</h2><p>{project.description || 'No project description provided.'}</p><div className="project-card-meta"><span>{project.source_type === 'GITHUB' ? 'GitHub repository' : 'ZIP archive'}</span><time>{new Date(project.updated_at).toLocaleDateString()}</time></div><div className="project-card-link">Open workspace <ArrowRight size={16} /></div></button><button className="project-delete" aria-label={`Delete ${project.name}`} onClick={() => { setPendingDelete(project.id); setDeleteError('') }}><Trash2 size={16} /> Delete</button></article>)}</div> : <Empty title="No projects found" detail={query ? 'Try a different search.' : 'Upload a ZIP or import a GitHub repository to get started.'} />}
+    {projectToDelete && <div className="dialog-backdrop" role="presentation"><div className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><button className="dialog-close" aria-label="Close" onClick={() => setPendingDelete(null)}><X size={18} /></button><span className="dialog-danger"><Trash2 size={21} /></span><h2 id="delete-title">Delete {projectToDelete.name}?</h2><p>This permanently removes the project and its saved analysis. This action cannot be undone.</p>{deleteError && <ErrorNotice message={deleteError} />}<div className="dialog-actions"><Button variant="secondary" onClick={() => setPendingDelete(null)} disabled={deleting}>Cancel</Button><Button onClick={confirmDelete} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete project'}</Button></div></div></div>}
   </div>
 }
 
@@ -69,24 +106,37 @@ export function ProcessingPage() {
   useEffect(() => { if (id && state.activeProjectId !== id) state.setActiveProjectId(id) }, [id])
   useEffect(() => { if (job?.status === 'complete') { const timer = window.setTimeout(() => navigate('/test-cases', { replace: true }), 700); return () => window.clearTimeout(timer) } }, [job?.status, navigate])
   if (!job) return <div className="page narrow"><PageHeader title="Loading saved results" subtitle="Checking the latest analysis for this project." /><Loading /></div>
-  const completeSteps = Math.min(pipelineStages.length, Math.floor(job.progress / (100 / pipelineStages.length)))
-  return <div className="processing-page"><div className="processing-card">
-    <div className={`processing-icon ${job.status}`}><Gauge size={28} /></div>
-    <span className="processing-kicker">{job.projectName}</span>
-    <h1>{job.status === 'failed' ? 'We couldn’t finish the analysis' : job.status === 'complete' ? 'Your test suite is ready' : job.stage}</h1>
-    <p>{job.status === 'running' ? 'You can leave this page open while TestForge works through your project.' : job.status === 'complete' ? 'Opening your generated test cases now.' : 'Your completed stages have been saved. You can return to the project later.'}</p>
+  return <div className="assistant-page"><div className="assistant-workspace">
+    <header className="assistant-header"><div className={`assistant-avatar ${job.status}`}><Bot size={26} /></div><div><span className="assistant-presence"><i /> TestForge AI · {job.status === 'running' ? 'Working' : job.status === 'complete' ? 'Complete' : 'Paused'}</span><h1>{job.projectName}</h1></div><Badge tone={job.status === 'failed' ? 'danger' : job.status === 'complete' ? 'success' : 'info'}>{job.status}</Badge></header>
+    <section className="assistant-message"><div className="message-icon"><Sparkles size={18} /></div><div><span>Current task</span><h2>{job.status === 'failed' ? 'I need your attention' : job.status === 'complete' ? 'Your verified test suite is ready' : job.stage}</h2><p>{job.status === 'running' ? 'I’m reading your project, checking assumptions against source evidence, and improving weak coverage automatically. No action is needed.' : job.status === 'complete' ? 'I’ve saved the optimized test suite and quality report. Opening your workspace now.' : 'Everything completed so far is saved. You can return to the project at any time.'}</p></div></section>
     {job.status === 'failed' && job.error && <ErrorNotice message={job.error} />}
-    <div className="progress-head"><span>Overall progress</span><strong>{job.progress}%</strong></div>
-    <div className="progress-track" aria-label={`${job.progress}% complete`}><i style={{ width: `${job.progress}%` }} /></div>
-    <div className="stage-list">{pipelineStages.map((stage, index) => <div key={stage} className={index < completeSteps || job.status === 'complete' ? 'done' : index === completeSteps && job.status === 'running' ? 'active' : ''}><span>{index < completeSteps || job.status === 'complete' ? <CheckCircle2 size={17} /> : <Clock3 size={17} />}</span><strong>{stage}</strong></div>)}</div>
+    <div className="assistant-stats"><div><Gauge size={18} /><span>Progress<strong>{job.progress}%</strong></span></div><div><Clock3 size={18} /><span>Estimated time<strong>{job.estimatedTime}</strong></span></div><div><TrendingUp size={18} /><span>Quality iteration<strong>{job.iteration || 'Preparing'}</strong></span></div></div>
+    <div className="progress-track assistant-progress" aria-label={`${job.progress}% complete`}><i style={{ width: `${job.progress}%` }} /></div>
+    <section className="activity-timeline"><div className="timeline-heading"><div><h2>AI activity</h2><p>Live milestones from this analysis</p></div>{job.status === 'running' && <span className="thinking"><i /><i /><i /></span>}</div>
+      <div className="timeline-list">{[...job.timeline].reverse().map((activity, index) => <article key={activity.id} className={activity.status}><span className="timeline-marker">{activity.status === 'failed' ? <CircleAlert size={16} /> : activity.status === 'active' ? <Sparkles size={16} /> : <CheckCircle2 size={16} />}</span><div><strong>{activity.label}</strong><p>{activity.detail}</p></div><time>{index === 0 && job.status === 'running' ? 'Just now' : activity.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></article>)}</div>
+    </section>
     {job.status === 'failed' && <Button variant="secondary" onClick={() => navigate('/projects')}>Back to projects</Button>}
   </div></div>
 }
 
-function TestCasesTable({ tests }: { tests: TestCase[] }) {
+function TestCaseGroups({ tests }: { tests: TestCase[] }) {
   const state = useAppState()
   const verification = new Map(state.artifacts.verification?.results.map((item) => [item.test_case_id, item]))
-  return <div className="table-card"><div className="table-scroll"><table><thead><tr><th>Test case</th><th>Category</th><th>Priority</th><th>Verification</th><th>Confidence</th></tr></thead><tbody>{tests.map((test) => { const result = verification.get(test.id); return <tr key={test.id}><td><strong>{test.title}</strong><small>{test.id} · {test.description}</small></td><td>{test.category}</td><td>{test.priority}</td><td><Badge tone={tone(result?.status)}>{result?.status ?? 'Pending'}</Badge></td><td>{result ? `${Math.round(result.confidence * 100)}%` : '—'}</td></tr> })}</tbody></table></div></div>
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [category, setCategory] = useState('all')
+  const [priority, setPriority] = useState('all')
+  const [status, setStatus] = useState('all')
+  const filtered = tests.filter((test) =>
+    (category === 'all' || test.category === category)
+    && (priority === 'all' || test.priority === priority)
+    && (status === 'all' || verification.get(test.id)?.status === status))
+  const groups = filtered.reduce<Record<string, TestCase[]>>((all, test) => {
+    const group = testGroup(test)
+    all[group] = [...(all[group] ?? []), test]
+    return all
+  }, {})
+  const toggle = (id: string) => setExpanded((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next })
+  return <div className="test-groups"><div className="test-filters"><label>Category<select value={category} onChange={(event) => setCategory(event.target.value)}><option value="all">All categories</option>{[...new Set(tests.map((test) => test.category))].map((value) => <option key={value}>{value}</option>)}</select></label><label>Priority<select value={priority} onChange={(event) => setPriority(event.target.value)}><option value="all">All priorities</option>{[...new Set(tests.map((test) => test.priority))].map((value) => <option key={value}>{value}</option>)}</select></label><label>Verification<select value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">All statuses</option><option>Verified</option><option>Partial</option><option>Failed</option></select></label><span>{filtered.length} of {tests.length} tests</span></div>{Object.entries(groups).map(([group, groupTests]) => <section className="test-group" key={group}><header><div className="group-icon"><Code2 size={18} /></div><div><h2>{group.replaceAll('_', ' ')}</h2><p>{groupTests.length} test case{groupTests.length === 1 ? '' : 's'}</p></div><Badge>{groupTests.filter((test) => verification.get(test.id)?.status === 'Verified').length} verified</Badge></header><div className="test-card-list">{groupTests.map((test) => { const result = verification.get(test.id); const confidence = confidenceLabel(result?.confidence); const open = expanded.has(test.id); return <article className={`test-card ${open ? 'expanded' : ''}`} key={test.id}><button className="test-card-summary" aria-expanded={open} onClick={() => toggle(test.id)}><span className={`test-status-dot ${result?.status?.toLowerCase() ?? 'pending'}`} /><div><div className="test-title-line"><strong>{test.title}</strong><code>{test.id}</code></div><p>{test.description}</p><div className="test-badges"><Badge tone={tone(result?.status)}>{result?.status ?? 'Pending'}</Badge><Badge>{test.priority}</Badge><Badge>{test.category}</Badge>{result?.verification_path && <Badge>{result.verification_path}</Badge>}<span className={`confidence-bars level-${confidence.level}`}><i /><i /><i /></span><small>{confidence.label}</small></div></div>{open ? <ChevronUp size={18} /> : <ChevronDown size={18} />}</button>{open && <div className="test-card-details"><div><h3>Test steps</h3><ol>{test.steps.map((step, index) => <li key={`${test.id}-step-${index}`}>{step}</li>)}</ol></div><div><h3>Expected results</h3><ul>{test.expected_results.map((expected, index) => <li key={`${test.id}-expected-${index}`}>{expected}</li>)}</ul></div>{result && <div className="evidence-panel"><h3>Verification details</h3><p><strong>{result.verification_path ?? 'Rule-Based'}</strong> · {confidence.label}</p>{result.findings.map((finding) => <span key={finding.check} className={`finding-${finding.status.toLowerCase()}`}><CheckCircle2 size={14} /><span><strong>{finding.check.replaceAll('_', ' ')}</strong>{finding.detail}</span></span>)}<h3>Source evidence</h3>{result.evidence.length ? result.evidence.map((item, index) => <span key={`${item.file}-${item.line}-${index}`}><Code2 size={14} /><span><strong>{item.file}{item.line ? `:${item.line}` : ''}</strong>{item.detail}</span></span>) : <p>No direct source references were returned.</p>}</div>}</div>}</article> })}</div></section>)}{!filtered.length && <Empty title="No matching tests" detail="Adjust the category, priority, or verification filters." />}</div>
 }
 
 export function TestCasesPage() {
@@ -95,7 +145,7 @@ export function TestCasesPage() {
   const verification = state.artifacts.verification
   const project = state.projects.find((item) => item.id === state.activeProjectId)
   return <div className="page"><PageHeader title="Test Cases" subtitle={project ? `Final verified suite for ${project.name}.` : 'Generated and verified test cases.'} action={tests.length ? <Button variant="secondary" onClick={() => download(`${project?.name ?? 'project'}-test-cases`, state.artifacts.generation)}><Download size={16} /> Export tests</Button> : undefined} />
-    <ActiveProjectGate>{tests.length ? <><div className="metrics three"><MetricCard icon={TestTube2} title="Generated tests" value={tests.length} helper="Final optimized suite" /><MetricCard icon={ShieldCheck} title="Verified" value={verification?.summary.verified ?? 0} helper="Confirmed against source" /><MetricCard icon={Gauge} title="Quality score" value={state.artifacts.quality ? `${state.artifacts.quality.final_score}%` : '—'} helper="After automatic optimization" /></div><Section title="Final test suite" description="Only the latest saved and verified results are shown."><TestCasesTable tests={tests} /></Section></> : <Empty title="No test cases yet" detail="This project has no completed analysis. Add a new project from the Dashboard or choose another project." action={<Button onClick={() => state.openUpload('zip')}>Add a project</Button>} />}</ActiveProjectGate>
+    <ActiveProjectGate>{state.artifactsLoading ? <ResultSkeleton /> : tests.length ? <><div className="metrics three"><MetricCard icon={TestTube2} title="Generated tests" value={tests.length} helper="Final optimized suite" /><MetricCard icon={ShieldCheck} title="Verified" value={verification?.summary.verified ?? 0} helper="Confirmed against source" /><MetricCard icon={Gauge} title="Quality score" value={state.artifacts.quality ? `${state.artifacts.quality.final_score}%` : '—'} helper="After automatic optimization" /></div><Section title="Final test suite" description="Grouped by feature with evidence and confidence at a glance."><TestCaseGroups tests={tests} /></Section></> : <Empty title="No test cases yet" detail="This project has no completed analysis. Add a new project from the Dashboard or choose another project." action={<Button onClick={() => state.openUpload('zip')}>Add a project</Button>} />}</ActiveProjectGate>
   </div>
 }
 
@@ -104,15 +154,32 @@ export function ReportsPage() {
   const navigate = useNavigate()
   const quality = state.artifacts.quality
   const verification = state.artifacts.verification
+  const generation = state.artifacts.generation
+  const understanding = state.artifacts.understanding?.result
   const project = state.projects.find((item) => item.id === state.activeProjectId)
+  const coverage = quality?.quality_evaluation.dimension_scores.coverage ?? generation?.coverage_summary.requirement_coverage ?? 0
+  const feedbackMissing = quality?.quality_evaluation.feedback.missing_categories
+  const missingCoverage = Array.isArray(feedbackMissing) ? feedbackMissing.filter((item): item is string => typeof item === 'string') : []
+  const recommendations = quality?.quality_evaluation.recommendations ?? []
+  const riskCount = (understanding?.ambiguities?.length ?? 0) + (verification?.summary.failed ?? 0)
   const exports = [
-    ['Generated test cases', 'test-cases', state.artifacts.generation],
+    ['Generated test cases', 'test-cases', generation],
     ['Verification results', 'verification', verification],
     ['Coverage and quality', 'quality-report', quality],
   ] as const
   return <div className="page"><PageHeader title="Reports" subtitle={project ? `Quality and verification results for ${project.name}.` : 'Final coverage, quality, and export options.'} />
-    <ActiveProjectGate>{quality && verification ? <><div className="report-hero"><div><span>Overall quality score</span><strong>{quality.final_score}</strong><small>out of 100</small></div><div className="report-summary"><p><CheckCircle2 size={18} /><span><strong>{verification.summary.verified}</strong> verified tests</span></p><p><Clock3 size={18} /><span><strong>{verification.summary.partial}</strong> partially verified</span></p><p><ShieldCheck size={18} /><span><strong>{quality.iterations}</strong> optimization iteration{quality.iterations === 1 ? '' : 's'}</span></p></div></div>
-      <div className="report-grid"><Section title="Quality dimensions" description="Final scores after automatic regeneration."><div className="dimension-list">{Object.entries(quality.quality_evaluation.dimension_scores).map(([name, value]) => <div key={name}><span>{name.replaceAll('_', ' ')}</span><strong>{value}%</strong><div><i style={{ width: `${value}%` }} /></div></div>)}</div></Section><Section title="Export results" description="Download the final saved artifacts as JSON."><div className="export-list">{exports.map(([label, filename, data]) => <div key={label}><span className="list-icon"><Download size={17} /></span><div><strong>{label}</strong><small>JSON · Ready</small></div><Button variant="secondary" onClick={() => download(`${project?.name ?? 'project'}-${filename}`, data)}>Download</Button></div>)}</div></Section></div></> : <Empty title="No report available" detail="A report appears when analysis and quality optimization complete." action={<Button onClick={() => navigate('/projects')}>Choose project</Button>} />}</ActiveProjectGate>
+    <ActiveProjectGate>{state.artifactsLoading ? <ResultSkeleton /> : quality && verification && generation ? <>
+      <section className="ai-summary"><div className="ai-summary-head"><span><BrainCircuit size={21} /></span><div><small>AI project brief</small><h2>{understanding?.project_summary || 'Project analysis complete'}</h2></div><Badge tone="success">Analysis complete</Badge></div><p>{understanding?.architecture || 'The project was analyzed and converted into an optimized, verified test suite.'}</p><div className="summary-insights"><span><Layers3 size={16} /><strong>{understanding?.components?.length ?? 0}</strong> modules analyzed</span><span><TestTube2 size={16} /><strong>{generation.total_after_deduplication}</strong> tests generated</span><span><Gauge size={16} /><strong>{quality.final_score}%</strong> quality</span><span><CircleAlert size={16} /><strong>{riskCount}</strong> risks to review</span></div></section>
+      <div className="report-dashboard"><article className="score-card"><div className="score-ring" style={{ '--score': `${quality.final_score * 3.6}deg` } as CSSProperties}><div><strong>{quality.final_score}</strong><span>Quality</span></div></div><div><Badge tone={quality.quality_evaluation.threshold_met ? 'success' : 'warning'}>{quality.quality_evaluation.threshold_met ? 'Target met' : 'Review suggested'}</Badge><h3>Overall test quality</h3><p>Improved by {quality.improvement_metrics.score_delta.toFixed(1)} points across {quality.iterations} iteration{quality.iterations === 1 ? '' : 's'}.</p></div></article>
+        <article className="coverage-card"><div className="card-icon"><Target size={20} /></div><span>Coverage</span><strong>{Math.round(coverage)}%</strong><div className="coverage-track"><i style={{ width: `${Math.min(100, coverage)}%` }} /></div><small>{missingCoverage.length ? `${missingCoverage.length} areas need attention` : 'No missing categories reported'}</small></article>
+        <article className="report-number-card"><div className="card-icon success"><CheckCircle2 size={20} /></div><span>Verified tests</span><strong>{verification.summary.verified}</strong><small>{verification.summary.partial} partial · {verification.summary.failed} failed</small></article>
+        <article className="report-number-card"><div className="card-icon"><TestTube2 size={20} /></div><span>Generated tests</span><strong>{generation.total_after_deduplication}</strong><small>{generation.total_generated - generation.total_after_deduplication} duplicates removed</small></article>
+      </div>
+      <div className="report-grid"><Section title="Quality dimensions" description="Final scores after automatic regeneration."><div className="dimension-list">{Object.entries(quality.quality_evaluation.dimension_scores).map(([name, value]) => <div key={name}><span>{name.replaceAll('_', ' ')}</span><strong>{value}%</strong><div><i style={{ width: `${value}%` }} /></div></div>)}</div></Section>
+        <Section title="Coverage gaps" description="Areas the AI recommends reviewing next."><div className="insight-card-list">{missingCoverage.length ? missingCoverage.map((item) => <div key={item}><CircleAlert size={17} /><div><strong>{item}</strong><small>Additional scenarios may improve coverage.</small></div></div>) : <div className="positive-insight"><CheckCircle2 size={18} /><div><strong>No missing categories reported</strong><small>The configured coverage target is represented.</small></div></div>}</div></Section></div>
+      <div className="report-grid"><Section title="AI recommendations" description="Actionable guidance from the final evaluation."><div className="recommendation-list">{recommendations.length ? recommendations.map((recommendation, index) => <div key={`${recommendation}-${index}`}><span><Lightbulb size={16} /></span><p>{recommendation}</p></div>) : <div className="positive-insight"><CheckCircle2 size={18} /><div><strong>No additional recommendations</strong><small>The quality evaluator returned no outstanding actions.</small></div></div>}</div></Section>
+        <Section title="Export workspace" description="Download final persisted artifacts as JSON."><div className="export-card-grid">{exports.map(([label, filename, data]) => <button key={label} onClick={() => download(`${project?.name ?? 'project'}-${filename}`, data)}><span><Download size={17} /></span><div><strong>{label}</strong><small>JSON export</small></div><ArrowRight size={16} /></button>)}</div></Section></div>
+    </> : <Empty title="No report available" detail="A report appears when analysis and quality optimization complete." action={<Button onClick={() => navigate('/projects')}>Choose project</Button>} />}</ActiveProjectGate>
   </div>
 }
 

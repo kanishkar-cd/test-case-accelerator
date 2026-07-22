@@ -54,7 +54,7 @@ def test_prompt_builder_loads_packaged_template() -> None:
     assert "Example" in prompt
 
 
-def test_generation_uses_json_object_and_preserves_classification() -> None:
+def test_generation_uses_json_object_and_normalizes_classification() -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch.model_validate(
         {"test_cases": [_case()]}
@@ -65,10 +65,11 @@ def test_generation_uses_json_object_and_preserves_classification() -> None:
     request = provider.generate_structured.call_args.kwargs
     assert request["response_model"] is CaseBatch
     assert "Application lifecycle behavior was detected" not in request["user_prompt"]
-    assert result["generated_test_cases"][0]["category"] == "integration"
-    assert result["generated_test_cases"][0]["priority"] == "high"
+    assert result["generated_test_cases"][0]["category"] == "positive"
+    assert result["generated_test_cases"][0]["priority"] == "medium"
     assert result["generated_test_cases"][0]["severity"] == "major"
     assert result["generated_test_cases"][0]["traceability"] == {
+        "priority_rule": "category: positive",
         "api_routes": [],
         "business_rules": [],
         "execution_flows": [],
@@ -251,7 +252,7 @@ def test_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
     assert request["response_model"] is CaseBatch
     assert "only one valid JSON object" in request["system_prompt"]
     assert "exact same test_cases JSON object" in prompt
-    assert "Valid category values are: functional, negative, boundary" in prompt
+    assert "Valid category values are: positive, negative, boundary" in prompt
     assert "Do not add markdown" in prompt
 
 

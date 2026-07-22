@@ -30,6 +30,22 @@ class TestCase(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_legacy_category(cls, value):
+        mapping = {
+            "functional": Category.POSITIVE,
+            "performance": Category.BOUNDARY,
+            "regression": Category.POSITIVE,
+            "validation": Category.NEGATIVE,
+            "edge_case": Category.BOUNDARY,
+            "integration": Category.EXCEPTION_INTEGRATION,
+            "exception": Category.EXCEPTION_INTEGRATION,
+            "exception/integration": Category.EXCEPTION_INTEGRATION,
+        }
+        raw = value.value if isinstance(value, Category) else value
+        return mapping.get(str(raw).casefold(), value)
+
     @field_validator("steps", "expected_results")
     @classmethod
     def non_empty_lists(cls, v: List[str]):

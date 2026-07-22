@@ -218,12 +218,8 @@ class VerificationRuleEngine:
             )
 
         status = self._overall_status(findings)
-        confidence = {
-            VerificationStatus.VERIFIED: 0.9,
-            VerificationStatus.PARTIAL: 0.55,
-            VerificationStatus.FAILED: 0.95,
-        }[status]
         evidence = self._unique_evidence(findings)
+        confidence = self._confidence(status, findings, evidence)
         return TestCaseVerification(
             test_case_id=case.id,
             status=status,
@@ -231,6 +227,18 @@ class VerificationRuleEngine:
             evidence=evidence,
             findings=findings,
         )
+
+    @staticmethod
+    def _confidence(status, findings, evidence) -> float:
+        conclusive = sum(item.status != VerificationStatus.PARTIAL for item in findings)
+        located = sum(item.line is not None for item in evidence)
+        if status == VerificationStatus.VERIFIED:
+            score = 0.68 + min(conclusive, 4) * 0.055 + min(located, 2) * 0.035
+        elif status == VerificationStatus.FAILED:
+            score = 0.72 + min(conclusive, 3) * 0.06 + min(located, 1) * 0.03
+        else:
+            score = 0.38 + min(conclusive, 2) * 0.07 + min(located, 1) * 0.04
+        return round(min(score, 0.98), 3)
 
     @classmethod
     def _uncovered_action_steps(
@@ -318,12 +326,14 @@ class VerificationRuleEngine:
     @staticmethod
     def _evidence(source, symbol, detail) -> VerificationEvidence:
         content = source.get("content", "")
-        line = None
-        if symbol:
-            for index, text in enumerate(content.splitlines(), start=1):
-                if symbol in text:
-                    line = index
-                    break
+        line = next(
+            (
+                index
+                for index, text in enumerate(content.splitlines(), start=1)
+                if (symbol and symbol in text) or (not symbol and text.strip())
+            ),
+            None,
+        )
         return VerificationEvidence(
             file=source["path"], symbol=symbol, line=line, detail=detail
         )

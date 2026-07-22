@@ -68,7 +68,8 @@ def test_rule_verification_confirms_endpoint_file_symbol_and_models() -> None:
 
     verification = result["results"][0]
     assert verification["status"] == "Verified"
-    assert verification["confidence"] == 0.9
+    assert verification["confidence"] == 0.97
+    assert verification["verification_path"] == "Rule-Based"
     assert verification["evidence"][0]["file"] == "app/api/projects.py"
     assert any(item["line"] == 2 for item in verification["evidence"])
 
@@ -175,7 +176,7 @@ def test_hybrid_verification_requests_behavioral_contract_checks() -> None:
         ]
     )
 
-    result = VerificationAgent(client=provider).verify([_case()], _stage3(), _sources())
+    result = VerificationAgent(client=provider, rule_confidence_threshold=1).verify([_case()], _stage3(), _sources())
 
     request = provider.generate_structured.call_args.kwargs
     assert request["response_model"] is VerificationBatch
@@ -188,7 +189,7 @@ def test_hybrid_verification_falls_back_for_missing_provider_results() -> None:
     provider = Mock()
     provider.generate_structured.return_value = VerificationBatch(verifications=[])
 
-    result = VerificationAgent(client=provider, retry_base_delay=0).verify(
+    result = VerificationAgent(client=provider, retry_base_delay=0, rule_confidence_threshold=1).verify(
         [_case()], _stage3(), _sources()
     )
 
@@ -222,7 +223,7 @@ def test_rate_limit_is_retried_and_then_merged() -> None:
     ]
     sleep = Mock()
 
-    result = VerificationAgent(client=provider, sleep=sleep).verify(
+    result = VerificationAgent(client=provider, sleep=sleep, rule_confidence_threshold=1).verify(
         [_case()], _stage3(), _sources()
     )
 
@@ -241,7 +242,7 @@ def test_exhausted_rate_limit_returns_partial_rule_results() -> None:
         "rate limited", response=response, body=None
     )
 
-    result = VerificationAgent(client=provider, retry_base_delay=0).verify(
+    result = VerificationAgent(client=provider, retry_base_delay=0, rule_confidence_threshold=1).verify(
         [_case()], _stage3(), _sources()
     )
 
@@ -253,7 +254,7 @@ def test_malformed_provider_response_returns_partial_rule_results() -> None:
     provider = Mock()
     provider.generate_structured.return_value = {"not_verifications": []}
 
-    result = VerificationAgent(client=provider, max_provider_attempts=1).verify(
+    result = VerificationAgent(client=provider, max_provider_attempts=1, rule_confidence_threshold=1).verify(
         [_case()], _stage3(), _sources()
     )
 
@@ -370,7 +371,7 @@ def test_merge_consolidates_each_check_with_deterministic_precedence() -> None:
         ]
     )
 
-    result = VerificationAgent(client=provider, rule_engine=rule_engine).verify(
+    result = VerificationAgent(client=provider, rule_engine=rule_engine, rule_confidence_threshold=0.81).verify(
         [_case()], _stage3(), _sources()
     )
 

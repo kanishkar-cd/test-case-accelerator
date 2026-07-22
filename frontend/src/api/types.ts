@@ -71,7 +71,7 @@ export interface Evidence { file: string; symbol?: string | null; line?: number 
 export interface Finding { check: string; status: 'Verified' | 'Partial' | 'Failed'; detail: string; evidence: Evidence[] }
 export interface VerificationItem {
   test_case_id: string; status: 'Verified' | 'Partial' | 'Failed'
-  confidence: number; evidence: Evidence[]; findings: Finding[]
+  confidence: number; verification_path?: 'Rule-Based' | 'Rule+LLM'; evidence: Evidence[]; findings: Finding[]
 }
 export interface VerificationResult {
   results: VerificationItem[]
