@@ -87,3 +87,8 @@ class DependencyService:
 
     def get_run(self, run_id: uuid.UUID) -> DependencyRun | None:
         return self._dependency_repository.get_by_id(run_id)
+
+    def get_latest_run(self, project_id: uuid.UUID) -> DependencyRun | None:
+        return self._dependency_repository.get_latest_completed_by_project_id(
+            project_id
+        )

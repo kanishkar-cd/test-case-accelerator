@@ -47,6 +47,15 @@ export interface Stage3Result {
 }
 export interface UnderstandingResponse { run_id: string; status: string; result: Stage3Result | null }
 
+export interface PipelineState {
+  project_id: string
+  dependency: DependencyRun | null
+  understanding: UnderstandingResponse | null
+  generation: TestGeneration | null
+  verification: VerificationResult | null
+  quality: QualityLoop | null
+}
+
 export interface TestCase {
   id: string; title: string; description: string; category: string
   priority: string; severity: string; preconditions: string[]; steps: string[]

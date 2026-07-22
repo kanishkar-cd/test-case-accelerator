@@ -70,6 +70,53 @@ def test_repository_logs_and_preserves_database_exception(caplog) -> None:
     session.rollback.assert_called_once()
 
 
+def test_repository_persists_generation_and_invalidates_downstream() -> None:
+    session = Mock()
+    repository = CodeUnderstandingRepository(session)
+    run = Mock(spec=CodeUnderstandingRun)
+    run.id = uuid.uuid4()
+    run.result = {
+        "project_summary": "Preserve me",
+        "test_verification": {"stale": True},
+        "quality_evaluation": {"stale": True},
+        "quality_optimization": {"stale": True},
+    }
+    generation = {"generated_test_cases": [], "total_generated": 0}
+
+    repository.save_test_generation(run, generation)
+
+    assert run.result == {
+        "project_summary": "Preserve me",
+        "test_generation": generation,
+    }
+    session.commit.assert_called_once_with()
+    session.refresh.assert_called_once_with(run)
+
+
+def test_repository_persists_verification_without_losing_prior_stages() -> None:
+    session = Mock()
+    repository = CodeUnderstandingRepository(session)
+    run = Mock(spec=CodeUnderstandingRun)
+    run.id = uuid.uuid4()
+    generation = {"generated_test_cases": []}
+    run.result = {
+        "project_summary": "Preserve me",
+        "test_generation": generation,
+    }
+    verification = {
+        "results": [],
+        "summary": {"verified": 0, "partial": 0, "failed": 0},
+        "total_verified": 0,
+    }
+
+    repository.save_test_verification(run, verification)
+
+    assert run.result["project_summary"] == "Preserve me"
+    assert run.result["test_generation"] is generation
+    assert run.result["test_verification"] is verification
+    session.commit.assert_called_once_with()
+
+
 def test_optimization_service_persists_loop_result() -> None:
     project_id, run_id = uuid.uuid4(), uuid.uuid4()
     run = Mock(spec=CodeUnderstandingRun)

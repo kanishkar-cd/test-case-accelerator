@@ -40,6 +40,10 @@ def test_standalone_generation_reuses_only_stage_three_artifact() -> None:
     service._test_generation_agent.generate.assert_called_once_with(
         {"project_summary": "Example", "architecture": "Layered"}
     )
+    service._code_understanding_repository.save_test_generation.assert_called_once_with(
+        run,
+        {"generated_test_cases": []},
+    )
 
 
 def test_standalone_stage_rejects_unknown_run() -> None:

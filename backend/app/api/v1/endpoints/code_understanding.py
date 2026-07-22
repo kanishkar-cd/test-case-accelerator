@@ -16,6 +16,7 @@ from app.dependencies.code_understanding import CodeUnderstandingServiceDependen
 from app.schemas.code_understanding import (
     CodeUnderstandingRequest,
     CodeUnderstandingResponse,
+    PipelineStateResponse,
     TestGenerationRequest,
     TestGenerationResponse,
     TestVerificationRequest,
@@ -145,6 +146,85 @@ def optimize_test_quality(
             request.verification.model_dump(mode="json"),
         )
     )
+
+
+@router.get(
+    "/projects/{project_id}/pipeline-state",
+    response_model=PipelineStateResponse,
+)
+def get_latest_pipeline_state(
+    project_id: uuid.UUID,
+    service: CodeUnderstandingServiceDependency,
+) -> PipelineStateResponse:
+    state = _execute(lambda: service.get_latest_pipeline_state(project_id))
+    dependency_run = state["dependency_run"]
+    understanding_run = state["understanding_run"]
+    return PipelineStateResponse(
+        project_id=project_id,
+        dependency=(
+            {
+                "run_id": dependency_run.id,
+                "project_id": dependency_run.project_id,
+                "project_path": dependency_run.project_path,
+                "status": dependency_run.status,
+                "files": dependency_run.files,
+            }
+            if dependency_run is not None
+            else None
+        ),
+        understanding=(
+            _run_response(understanding_run)
+            if understanding_run is not None
+            else None
+        ),
+        generation=state["test_generation"],
+        verification=state["test_verification"],
+        quality=state["quality_optimization"],
+    )
+
+
+@router.get(
+    "/projects/{project_id}/code-understanding-runs/latest",
+    response_model=CodeUnderstandingResponse,
+)
+def get_latest_code_understanding_run(
+    project_id: uuid.UUID,
+    service: CodeUnderstandingServiceDependency,
+) -> CodeUnderstandingResponse:
+    run = _execute(lambda: service.get_latest_run(project_id))
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Code-understanding run not found")
+    return _run_response(run)
+
+
+@router.get(
+    "/projects/{project_id}/generated-test-cases/latest",
+    response_model=TestGenerationResponse,
+)
+def get_latest_generated_test_cases(
+    project_id: uuid.UUID,
+    service: CodeUnderstandingServiceDependency,
+) -> TestGenerationResponse:
+    state = _execute(lambda: service.get_latest_pipeline_state(project_id))
+    generation = state["test_generation"]
+    if generation is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Generated test cases not found")
+    return TestGenerationResponse.model_validate(generation)
+
+
+@router.get(
+    "/projects/{project_id}/verification-results/latest",
+    response_model=TestVerificationResponse,
+)
+def get_latest_verification_results(
+    project_id: uuid.UUID,
+    service: CodeUnderstandingServiceDependency,
+) -> TestVerificationResponse:
+    state = _execute(lambda: service.get_latest_pipeline_state(project_id))
+    verification = state["test_verification"]
+    if verification is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Verification results not found")
+    return TestVerificationResponse.model_validate(verification)
 
 
 def _run_response(run) -> CodeUnderstandingResponse:

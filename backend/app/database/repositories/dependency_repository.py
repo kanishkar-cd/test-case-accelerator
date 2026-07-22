@@ -3,6 +3,7 @@
 import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,21 @@ class DependencyRepository:
 
     def get_by_id(self, run_id: uuid.UUID) -> DependencyRun | None:
         return self._session.get(DependencyRun, run_id)
+
+    def get_latest_completed_by_project_id(
+        self,
+        project_id: uuid.UUID,
+    ) -> DependencyRun | None:
+        statement = (
+            select(DependencyRun)
+            .where(
+                DependencyRun.project_id == project_id,
+                DependencyRun.status == "completed",
+            )
+            .order_by(DependencyRun.created_at.desc(), DependencyRun.id.desc())
+            .limit(1)
+        )
+        return self._session.scalar(statement)
 
     def complete(self, run: DependencyRun, metadata: list[FileMetadata]) -> None:
         run.files.extend(

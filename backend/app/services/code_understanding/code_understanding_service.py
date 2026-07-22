@@ -217,12 +217,14 @@ class CodeUnderstandingService:
         code_understanding_run_id: uuid.UUID,
     ) -> dict:
         """Run Stage 4 from a completed, project-owned Stage 3 run."""
-        stage3_payload, _ = self._load_stage3_artifact(
+        stage3_payload, run = self._load_stage3_artifact(
             project_id, code_understanding_run_id
         )
         if self._test_generation_agent is None:
             raise CodeUnderstandingRunNotReadyError("Test generation is not configured")
-        return self._test_generation_agent.generate(stage3_payload)
+        generation = self._test_generation_agent.generate(stage3_payload)
+        self._code_understanding_repository.save_test_generation(run, generation)
+        return generation
 
     def verify_test_cases(
         self,
@@ -255,11 +257,16 @@ class CodeUnderstandingService:
             source_directory=source_directory,
             discovered_files=dependency_run.files,
         )
-        return self._test_verification_agent.verify(
+        verification = self._test_verification_agent.verify(
             test_cases,
             stage3_payload,
             [item.model_dump(mode="json") for item in context.files],
         )
+        self._code_understanding_repository.save_test_verification(
+            run,
+            verification,
+        )
+        return verification
 
     def evaluate_test_quality(
         self,
@@ -388,6 +395,32 @@ class CodeUnderstandingService:
         run_id: uuid.UUID,
     ) -> CodeUnderstandingRun | None:
         return self._code_understanding_repository.get_by_id(run_id)
+
+    def get_latest_run(
+        self,
+        project_id: uuid.UUID,
+    ) -> CodeUnderstandingRun | None:
+        return self._code_understanding_repository.get_latest_completed_by_project_id(
+            project_id
+        )
+
+    def get_latest_pipeline_state(self, project_id: uuid.UUID) -> dict:
+        if self._project_repository.get_by_id(project_id) is None:
+            raise ProjectNotFoundError("Project not found")
+
+        dependency_run = (
+            self._dependency_repository.get_latest_completed_by_project_id(project_id)
+        )
+        understanding_run = self.get_latest_run(project_id)
+        result = dict(understanding_run.result or {}) if understanding_run else {}
+        return {
+            "project_id": project_id,
+            "dependency_run": dependency_run,
+            "understanding_run": understanding_run,
+            "test_generation": result.get("test_generation"),
+            "test_verification": result.get("test_verification"),
+            "quality_optimization": result.get("quality_optimization"),
+        }
 
     def _resolve_source_directory(
         self,

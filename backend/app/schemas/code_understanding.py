@@ -14,6 +14,8 @@ from app.agents.code_understanding.agent import (
 from app.database.models.code_understanding import CodeUnderstandingStatus
 from app.schemas.test_case import TestCase, TestGenerationResult
 from app.schemas.test_verification import TestVerificationResult
+from app.schemas.dependency import DependencyRunDetail
+from app.schemas.test_quality import QualityLoopResult
 
 
 class CodeUnderstandingRequest(BaseModel):
@@ -56,3 +58,14 @@ class TestVerificationRequest(BaseModel):
 
 class TestVerificationResponse(TestVerificationResult):
     """Standalone Stage 5 output."""
+
+
+class PipelineStateResponse(BaseModel):
+    """Latest persisted Stage 2-6 artifacts for a project."""
+
+    project_id: uuid.UUID
+    dependency: DependencyRunDetail | None = None
+    understanding: CodeUnderstandingResponse | None = None
+    generation: TestGenerationResponse | None = None
+    verification: TestVerificationResponse | None = None
+    quality: QualityLoopResult | None = None

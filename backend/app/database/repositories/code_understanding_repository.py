@@ -81,6 +81,24 @@ class CodeUnderstandingRepository:
         )
         return list(self._session.scalars(statement).all())
 
+    def get_latest_completed_by_project_id(
+        self,
+        project_id: uuid.UUID,
+    ) -> CodeUnderstandingRun | None:
+        statement = (
+            select(CodeUnderstandingRun)
+            .where(
+                CodeUnderstandingRun.project_id == project_id,
+                CodeUnderstandingRun.status == CodeUnderstandingStatus.COMPLETED,
+            )
+            .order_by(
+                CodeUnderstandingRun.created_at.desc(),
+                CodeUnderstandingRun.id.desc(),
+            )
+            .limit(1)
+        )
+        return self._session.scalar(statement)
+
     def mark_running(
         self,
         run: CodeUnderstandingRun,
@@ -121,6 +139,38 @@ class CodeUnderstandingRepository:
         )
         run.result = result
         self._commit_and_refresh(run, method="save_quality_optimization")
+        return run
+
+    def save_test_generation(
+        self,
+        run: CodeUnderstandingRun,
+        generation: dict[str, Any],
+    ) -> CodeUnderstandingRun:
+        """Persist Stage 4 and invalidate artifacts derived from an older suite."""
+        result = dict(run.result or {})
+        result["test_generation"] = generation
+        for key in (
+            "test_verification",
+            "quality_evaluation",
+            "quality_optimization",
+        ):
+            result.pop(key, None)
+        run.result = result
+        self._commit_and_refresh(run, method="save_test_generation")
+        return run
+
+    def save_test_verification(
+        self,
+        run: CodeUnderstandingRun,
+        verification: dict[str, Any],
+    ) -> CodeUnderstandingRun:
+        """Persist Stage 5 without replacing Stage 3 or Stage 4 artifacts."""
+        result = dict(run.result or {})
+        result["test_verification"] = verification
+        result.pop("quality_evaluation", None)
+        result.pop("quality_optimization", None)
+        run.result = result
+        self._commit_and_refresh(run, method="save_test_verification")
         return run
 
     def fail(

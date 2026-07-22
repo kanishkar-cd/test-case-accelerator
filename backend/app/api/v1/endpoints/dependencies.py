@@ -68,3 +68,29 @@ def get_dependency_run(
         status=run.status,
         files=run.files,
     )
+
+
+@router.get(
+    "/projects/{project_id}/dependency-runs/latest",
+    response_model=DependencyRunDetail,
+)
+def get_latest_dependency_run(
+    project_id: uuid.UUID,
+    dependency_service: DependencyServiceDependency,
+) -> DependencyRunDetail:
+    try:
+        run = dependency_service.get_latest_run(project_id)
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Database operation failed",
+        ) from error
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dependency run not found")
+    return DependencyRunDetail(
+        run_id=run.id,
+        project_id=run.project_id,
+        project_path=run.project_path,
+        status=run.status,
+        files=run.files,
+    )

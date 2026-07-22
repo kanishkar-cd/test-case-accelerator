@@ -1,4 +1,4 @@
-import type { DependencyResponse, DependencyRun, Project, ProjectList, QualityLoop, TestGeneration, UnderstandingResponse, VerificationResult } from './types'
+import type { DependencyResponse, DependencyRun, PipelineState, Project, ProjectList, QualityLoop, TestGeneration, UnderstandingResponse, VerificationResult } from './types'
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api'
 
@@ -28,8 +28,13 @@ export const api = {
   deleteProject: (id: string) => request<void>(`/projects/${id}`, { method: 'DELETE' }),
   dependency: (projectId: string) => request<DependencyResponse>(`/projects/${projectId}/dependencies`, { method: 'POST' }),
   dependencyRun: (runId: string) => request<DependencyRun>(`/dependency-runs/${runId}`),
+  latestDependencyRun: (projectId: string) => request<DependencyRun>(`/projects/${projectId}/dependency-runs/latest`),
   understand: (projectId: string, runId: string) => request<UnderstandingResponse>(`/projects/${projectId}/understand`, json({ dependency_run_id: runId })),
+  latestUnderstanding: (projectId: string) => request<UnderstandingResponse>(`/projects/${projectId}/code-understanding-runs/latest`),
   generate: (projectId: string, runId: string) => request<TestGeneration>(`/projects/${projectId}/generate-test-cases`, json({ code_understanding_run_id: runId })),
+  latestGeneration: (projectId: string) => request<TestGeneration>(`/projects/${projectId}/generated-test-cases/latest`),
   verify: (projectId: string, runId: string, tests: TestGeneration['generated_test_cases']) => request<VerificationResult>(`/projects/${projectId}/verify-test-cases`, json({ code_understanding_run_id: runId, test_cases: tests })),
+  latestVerification: (projectId: string) => request<VerificationResult>(`/projects/${projectId}/verification-results/latest`),
+  pipelineState: (projectId: string) => request<PipelineState>(`/projects/${projectId}/pipeline-state`),
   optimize: (projectId: string, runId: string, tests: TestGeneration['generated_test_cases'], verification: VerificationResult) => request<QualityLoop>(`/projects/${projectId}/optimize-test-quality`, json({ code_understanding_run_id: runId, test_cases: tests, verification })),
 }

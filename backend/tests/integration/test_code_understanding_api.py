@@ -278,6 +278,10 @@ def test_openapi_exposes_independent_and_pipeline_routes(client) -> None:
     assert "/projects/{project_id}/pipeline" in paths
     assert "/projects/{project_id}/evaluate-test-quality" in paths
     assert "/projects/{project_id}/optimize-test-quality" in paths
+    assert "/projects/{project_id}/pipeline-state" in paths
+    assert "/projects/{project_id}/code-understanding-runs/latest" in paths
+    assert "/projects/{project_id}/generated-test-cases/latest" in paths
+    assert "/projects/{project_id}/verification-results/latest" in paths
 
 
 def test_evaluate_test_quality_endpoint_returns_stage_six_result(client) -> None:
@@ -341,3 +345,100 @@ def test_evaluate_test_quality_endpoint_returns_stage_six_result(client) -> None
     assert response.status_code == 200
     assert response.json()["overall_score"] == 95
     service.evaluate_test_quality.assert_called_once()
+
+
+def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
+    project_id, dependency_run_id, understanding_run_id = (
+        uuid.uuid4(),
+        uuid.uuid4(),
+        uuid.uuid4(),
+    )
+    generation = {
+        "generated_test_cases": [],
+        "coverage_summary": {},
+        "total_generated": 0,
+        "total_after_deduplication": 0,
+    }
+    verification = {
+        "results": [],
+        "summary": {"verified": 0, "partial": 0, "failed": 0},
+        "total_verified": 0,
+    }
+    understanding_result = {
+        "project_summary": "Persisted project",
+        "architecture": "Layered",
+        "test_generation": generation,
+        "test_verification": verification,
+    }
+    service = Mock()
+    service.get_latest_pipeline_state.return_value = {
+        "project_id": project_id,
+        "dependency_run": Mock(
+            id=dependency_run_id,
+            project_id=project_id,
+            project_path="/storage/project/source",
+            status="completed",
+            files=[],
+        ),
+        "understanding_run": Mock(
+            id=understanding_run_id,
+            status="completed",
+            result=understanding_result,
+        ),
+        "test_generation": generation,
+        "test_verification": verification,
+        "quality_optimization": None,
+    }
+    app.dependency_overrides[get_code_understanding_service] = lambda: service
+
+    response = client.get(f"/projects/{project_id}/pipeline-state")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["dependency"]["run_id"] == str(dependency_run_id)
+    assert body["understanding"]["run_id"] == str(understanding_run_id)
+    assert body["generation"] == generation
+    assert body["verification"] == verification
+
+
+def test_latest_artifact_endpoints_return_persisted_results(client) -> None:
+    project_id, run_id = uuid.uuid4(), uuid.uuid4()
+    generation = {
+        "generated_test_cases": [],
+        "coverage_summary": {},
+        "total_generated": 0,
+        "total_after_deduplication": 0,
+    }
+    verification = {
+        "results": [],
+        "summary": {"verified": 0, "partial": 0, "failed": 0},
+        "total_verified": 0,
+    }
+    service = Mock()
+    service.get_latest_run.return_value = Mock(
+        id=run_id,
+        status="completed",
+        result={"project_summary": "Persisted", "architecture": "Layered"},
+    )
+    service.get_latest_pipeline_state.return_value = {
+        "test_generation": generation,
+        "test_verification": verification,
+    }
+    app.dependency_overrides[get_code_understanding_service] = lambda: service
+
+    understanding = client.get(
+        f"/projects/{project_id}/code-understanding-runs/latest"
+    )
+    generated = client.get(
+        f"/projects/{project_id}/generated-test-cases/latest"
+    )
+    verified = client.get(
+        f"/projects/{project_id}/verification-results/latest"
+    )
+
+    assert understanding.status_code == 200
+    assert understanding.json()["run_id"] == str(run_id)
+    assert generated.status_code == 200
+    assert generated.json() == generation
+    assert verified.status_code == 200
+    assert verified.json() == verification
