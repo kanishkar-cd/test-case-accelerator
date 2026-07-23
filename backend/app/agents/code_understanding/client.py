@@ -234,6 +234,9 @@ class GroqStructuredOutputClient:
         user_prompt: str,
         response_model: type[BaseModel],
         max_completion_tokens: int | None = None,
+        context: object | None = None,
+        max_file_characters: int = 2500,
+        max_total_characters: int = 10000,
     ) -> BaseModel:
         schema = json.dumps(
             response_model.model_json_schema(),
@@ -307,6 +310,116 @@ class GroqStructuredOutputClient:
             requested_tokens, effective_tokens,
             self._tokens_per_minute,
         )
+
+        # Telemetry logging block before LLM request
+        if context is not None:
+            project_id = getattr(context, "project_id", None)
+            dependency_run_id = getattr(context, "dependency_run_id", None)
+            files = getattr(context, "files", [])
+            omitted_files = getattr(context, "omitted_files", [])
+            
+            files_included = len(files)
+            files_skipped = len(omitted_files)
+            
+            per_file_chars = {}
+            per_file_metadata = {}
+            total_metadata_size = 0
+            file_contribs = []
+            
+            for f in files:
+                path = getattr(f, "path", "")
+                content = getattr(f, "content", "")
+                content_len = len(content)
+                per_file_chars[path] = content_len
+                
+                # Metadata calculation (exclude content field)
+                if hasattr(f, "model_dump"):
+                    f_dict = f.model_dump(mode="json")
+                elif hasattr(f, "__dict__"):
+                    f_dict = dict(f.__dict__)
+                else:
+                    f_dict = {}
+                f_dict.pop("content", None)
+                meta_str = json.dumps(f_dict, ensure_ascii=False, separators=(",", ":"))
+                meta_size = len(meta_str)
+                per_file_metadata[path] = meta_size
+                total_metadata_size += meta_size
+                
+                # Serialized size of the file context
+                if hasattr(f, "model_dump"):
+                    f_ser_str = json.dumps(f.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
+                else:
+                    f_ser_str = json.dumps(f_dict, ensure_ascii=False, separators=(",", ":"))
+                f_ser_size = len(f_ser_str)
+                
+                file_contribs.append({
+                    "path": path,
+                    "raw_chars": content_len,
+                    "serialized_chars": f_ser_size,
+                    "metadata_chars": meta_size
+                })
+            
+            raw_source_chars = sum(per_file_chars.values())
+            
+            if hasattr(context, "model_dump"):
+                repo_context_json = json.dumps(context.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
+            else:
+                repo_context_json = ""
+            repo_context_size = len(repo_context_json)
+            
+            # calculate wire request size
+            wire_payload = {
+                "model": self._model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"{user_prompt}\n\nRequired JSON schema:\n{schema}"},
+                ],
+                "response_format": {"type": "json_object"},
+                "max_completion_tokens": effective_tokens,
+            }
+            if "gpt-oss" in self._model.casefold():
+                wire_payload["reasoning_effort"] = "low"
+            wire_request_size = len(json.dumps(wire_payload, ensure_ascii=False, separators=(",", ":")))
+            
+            # 10 largest files contributing to the prompt (sorted by serialized_chars descending)
+            top_files = sorted(file_contribs, key=lambda x: x["serialized_chars"], reverse=True)[:10]
+            
+            logger.info("Project ID: %s", project_id)
+            logger.info("Dependency Run ID: %s", dependency_run_id)
+            logger.info("Files included/skipped: Included = %d, Skipped = %d", files_included, files_skipped)
+            logger.info("Per-file source chars: %s", per_file_chars)
+            logger.info("Per-file metadata chars: %s", per_file_metadata)
+            logger.info("Raw source size: %d", raw_source_chars)
+            logger.info("repository_context size: %d", repo_context_size)
+            logger.info("System prompt size: %d", len(system_prompt))
+            logger.info("User prompt size: %d", len(user_prompt))
+            logger.info("Output schema size: %d", len(schema))
+            logger.info("Final wire size: %d", wire_request_size)
+            logger.info("Estimated prompt tokens: %d", prompt_tokens)
+            logger.info("Active prompt limits: Per-file limit = %d, Total source limit = %d", max_file_characters, max_total_characters)
+            
+            logger.info("10 largest files contributing to the prompt:")
+            for idx, item in enumerate(top_files, 1):
+                logger.info(
+                    "[%d] File: %s | Raw chars: %d | Serialized chars: %d | Metadata chars: %d",
+                    idx, item["path"], item["raw_chars"], item["serialized_chars"], item["metadata_chars"]
+                )
+            
+            summary = (
+                "\n===== STAGE 3 PROMPT SUMMARY =====\n"
+                f"Files included: {files_included}\n"
+                f"Files skipped: {files_skipped}\n"
+                f"Raw source: {raw_source_chars}\n"
+                f"Metadata: {total_metadata_size}\n"
+                f"Repository context: {repo_context_size}\n"
+                f"Schema: {len(schema)}\n"
+                f"Wire size: {wire_request_size}\n"
+                f"Estimated tokens: {prompt_tokens}\n"
+                "================================="
+            )
+            print(summary)
+            logger.info(summary)
+
         try:
             response = self._client.chat.completions.create(
                 model=self._model,
@@ -492,12 +605,18 @@ class ResilientStructuredOutputClient:
         user_prompt: str,
         response_model: type[BaseModel],
         max_completion_tokens: int | None = None,
+        context: object | None = None,
+        max_file_characters: int = 2500,
+        max_total_characters: int = 10000,
     ) -> BaseModel:
         request = {
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
             "response_model": response_model,
             "max_completion_tokens": max_completion_tokens,
+            "context": context,
+            "max_file_characters": max_file_characters,
+            "max_total_characters": max_total_characters,
         }
         try:
             return self._attempt_provider(

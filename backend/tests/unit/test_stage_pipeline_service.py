@@ -76,3 +76,85 @@ def test_understand_and_pipeline_select_expected_orchestration_mode() -> None:
     service._execute_understanding.assert_called_with(
         project_id, dependency_run_id, include_pipeline=True
     )
+
+
+def test_execute_understanding_skips_completed_stages() -> None:
+    from app.database.models.code_understanding import CodeUnderstandingStatus
+    project_id = uuid.uuid4()
+    dependency_run_id = uuid.uuid4()
+    
+    project = Mock(id=project_id, storage_path="path")
+    dependency_run = Mock(
+        id=dependency_run_id,
+        project_id=project_id,
+        status="completed",
+        files=[]
+    )
+    
+    existing_run = Mock(
+        id=uuid.uuid4(),
+        status="failed",
+        result={
+            "project_summary": "Skipped stage 3 summary",
+            "architecture": "Layered"
+        }
+    )
+    
+    service = object.__new__(CodeUnderstandingService)
+    service._project_repository = Mock()
+    service._project_repository.get_by_id.return_value = project
+    service._dependency_repository = Mock()
+    service._dependency_repository.get_by_id.return_value = dependency_run
+    service._code_understanding_repository = Mock()
+    service._code_understanding_repository.get_by_dependency_run_id.return_value = [existing_run]
+    
+    service._resolve_source_directory = Mock(return_value=Mock())
+    service._cache_manager = None
+    
+    service._agent = Mock()
+    service._test_generation_agent = Mock()
+    service._test_generation_agent.generate.return_value = {"generated_test_cases": []}
+    service._quality_loop_service = None
+    service._test_verification_agent = None
+    
+    service._code_understanding_repository.complete.return_value = existing_run
+    
+    res = service._execute_understanding(project_id, dependency_run_id, include_pipeline=True)
+    
+    service._agent.analyze.assert_not_called()
+    service._test_generation_agent.generate.assert_called_once()
+    service._code_understanding_repository.save_test_generation.assert_called_once()
+
+
+def test_execute_understanding_rejects_concurrent_running_run() -> None:
+    from app.services.code_understanding.code_understanding_service import CodeUnderstandingError
+    project_id = uuid.uuid4()
+    dependency_run_id = uuid.uuid4()
+    
+    project = Mock(id=project_id, storage_path="path")
+    dependency_run = Mock(
+        id=dependency_run_id,
+        project_id=project_id,
+        status="completed",
+        files=[]
+    )
+    
+    existing_run = Mock(
+        id=uuid.uuid4(),
+        status="running",
+        result={
+            "project_summary": "Active summary",
+            "architecture": "Layered"
+        }
+    )
+    
+    service = object.__new__(CodeUnderstandingService)
+    service._project_repository = Mock()
+    service._project_repository.get_by_id.return_value = project
+    service._dependency_repository = Mock()
+    service._dependency_repository.get_by_id.return_value = dependency_run
+    service._code_understanding_repository = Mock()
+    service._code_understanding_repository.get_by_dependency_run_id.return_value = [existing_run]
+    
+    with pytest.raises(CodeUnderstandingError, match="resume is already running"):
+        service._execute_understanding(project_id, dependency_run_id, include_pipeline=True)

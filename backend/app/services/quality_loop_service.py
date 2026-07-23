@@ -66,6 +66,7 @@ class QualityLoopService:
         initial_verification: dict[str, Any] | TestVerificationResult | None = None,
         resume_state: dict[str, Any] | None = None,
         checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
+        repo_root: str | None = None,
     ) -> QualityLoopResult:
         resume_state = resume_state or {}
         generation = (
@@ -96,7 +97,7 @@ class QualityLoopService:
                     initial_verification
                 ).model_dump(mode="json")
             else:
-                verification = self._verifier.verify(cases, stage3_payload, source_files)
+                verification = self._verifier.verify(cases, stage3_payload, source_files, repo_root=repo_root)
             if checkpoint is not None:
                 checkpoint("verification", {
                     "generation": generation,

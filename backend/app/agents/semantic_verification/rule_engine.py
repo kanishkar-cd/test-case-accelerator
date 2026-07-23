@@ -59,10 +59,11 @@ class VerificationRuleEngine:
         test_cases: list[TestCase],
         stage3_payload: dict[str, Any],
         source_files: list[dict[str, Any]],
+        repo_root: str | None = None,
     ) -> list[TestCaseVerification]:
         duplicates = self._duplicate_ids(test_cases)
         return [
-            self._verify_case(case, stage3_payload, source_files, case.id in duplicates)
+            self._verify_case(case, stage3_payload, source_files, case.id in duplicates, repo_root=repo_root)
             for case in test_cases
         ]
 
@@ -93,6 +94,7 @@ class VerificationRuleEngine:
         stage3: dict[str, Any],
         source_files: list[dict[str, Any]],
         duplicate: bool,
+        repo_root: str | None = None,
     ) -> TestCaseVerification:
         findings: list[VerificationFinding] = []
         if duplicate:
@@ -137,9 +139,7 @@ class VerificationRuleEngine:
         method = self._text(trace, "method") or self._text(route_reference, "method")
 
         if file_name:
-            source = next(
-                (item for item in source_files if item["path"] == file_name), None
-            )
+            source = self._find_source_file(source_files, file_name, repo_root)
             if source is None:
                 findings.append(
                     self._finding(
@@ -213,7 +213,7 @@ class VerificationRuleEngine:
                     )
                 )
             else:
-                evidence = self._endpoint_evidence(endpoint, source_files)
+                evidence = self._endpoint_evidence(endpoint, source_files, repo_root=repo_root)
                 findings.append(
                     self._finding(
                         "endpoint_exists",
@@ -563,11 +563,8 @@ class VerificationRuleEngine:
             file=source["path"], symbol=symbol, line=line, detail=detail
         )
 
-    def _endpoint_evidence(self, endpoint, source_files) -> VerificationEvidence:
-        source = next(
-            (item for item in source_files if item["path"] == endpoint.get("file")),
-            None,
-        )
+    def _endpoint_evidence(self, endpoint, source_files, repo_root=None) -> VerificationEvidence:
+        source = self._find_source_file(source_files, endpoint.get("file"), repo_root)
         if source:
             return self._evidence(
                 source,
@@ -579,6 +576,73 @@ class VerificationRuleEngine:
             symbol=endpoint.get("handler"),
             detail=f"{endpoint.get('method')} {endpoint.get('route')}",
         )
+
+    def _find_source_file(
+        self,
+        source_files: list[dict[str, Any]],
+        referenced_path: str | None,
+        repo_root: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not referenced_path:
+            return None
+
+        # Normalize referenced path
+        ref_clean = referenced_path.replace("\\", "/").strip().lstrip("./")
+        ref_parts = [p for p in ref_clean.split("/") if p]
+
+        matched_source = None
+
+        # 1. Exact match
+        for item in source_files:
+            item_path = item["path"].replace("\\", "/").strip().lstrip("./")
+            if item_path == ref_clean:
+                matched_source = item
+                break
+
+        # 2. Suffix match (e.g. app/auth.py matches testing/sample-ecommerce/app/auth.py)
+        if not matched_source:
+            for item in source_files:
+                item_path = item["path"].replace("\\", "/").strip().lstrip("./")
+                item_parts = [p for p in item_path.split("/") if p]
+                if len(item_parts) >= len(ref_parts):
+                    if item_parts[-len(ref_parts):] == ref_parts:
+                        matched_source = item
+                        break
+
+        # 3. Basename match fallback (if unique)
+        if not matched_source and ref_parts:
+            ref_basename = ref_parts[-1]
+            basename_matches = []
+            for item in source_files:
+                item_path = item["path"].replace("\\", "/").strip().lstrip("./")
+                item_basename = item_path.split("/")[-1]
+                if item_basename == ref_basename:
+                    basename_matches.append(item)
+            if len(basename_matches) == 1:
+                matched_source = basename_matches[0]
+
+        # Log diagnostics
+        import logging
+        from pathlib import Path
+        logger = logging.getLogger("app.agents.semantic_verification")
+        
+        indexed_paths = [item["path"] for item in source_files]
+        resolved_absolute = None
+        if matched_source and repo_root:
+            try:
+                resolved_absolute = str(Path(repo_root) / matched_source["path"])
+            except Exception:
+                pass
+
+        logger.info("--- Stage 5 Path Resolution Diagnosis ---")
+        logger.info(f"Repository Root: {repo_root}")
+        logger.info(f"Referenced Path: {referenced_path}")
+        logger.info(f"Indexed Paths: {indexed_paths}")
+        logger.info(f"Resolved Absolute Path: {resolved_absolute}")
+        logger.info(f"Lookup Result: {'Success' if matched_source else 'Failure'}")
+        logger.info("----------------------------------------")
+
+        return matched_source
 
     @staticmethod
     def _overall_status(findings) -> VerificationStatus:

@@ -303,3 +303,60 @@ def test_invalid_cerebras_model_raises_configuration_error(monkeypatch) -> None:
         LLMProviderConfigurationError, match="Invalid Cerebras model configuration"
     ):
         validate_llm_provider_configuration(settings)
+
+
+def test_structured_output_client_logs_telemetry(caplog) -> None:
+    import logging
+    parsed = CodeUnderstandingResult(
+        project_summary="Example",
+        architecture="Layered",
+    )
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(message=Mock(content=parsed.model_dump_json()))]
+    )
+    client = GroqStructuredOutputClient(sdk_client, "configured-model")
+
+    # Mock context
+    class MockFile:
+        def __init__(self, path: str, content: str) -> None:
+            self.path = path
+            self.content = content
+            
+        def model_dump(self, mode: str = "json") -> dict:
+            return {"path": self.path, "content": self.content, "extra": "data"}
+
+    class MockContext:
+        def __init__(self) -> None:
+            self.project_id = "test-project-id"
+            self.dependency_run_id = "test-run-id"
+            self.files = [MockFile("app/main.py", "print('hello')")]
+            self.omitted_files = []
+
+        def model_dump(self, mode: str = "json") -> dict:
+            return {
+                "project_id": self.project_id,
+                "dependency_run_id": self.dependency_run_id,
+                "files": [f.model_dump() for f in self.files],
+                "omitted_files": []
+            }
+
+    context = MockContext()
+    
+    with caplog.at_level(logging.INFO):
+        client.generate_structured(
+            system_prompt="system-prompt",
+            user_prompt="user-prompt",
+            response_model=CodeUnderstandingResult,
+            context=context,
+            max_file_characters=2000,
+            max_total_characters=5000,
+        )
+
+    # Check logs
+    assert "Project ID: test-project-id" in caplog.text
+    assert "Dependency Run ID: test-run-id" in caplog.text
+    assert "Files included/skipped: Included = 1, Skipped = 0" in caplog.text
+    assert "Raw source size: 14" in caplog.text
+    assert "===== STAGE 3 PROMPT SUMMARY =====" in caplog.text
+

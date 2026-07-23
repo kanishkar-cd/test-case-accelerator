@@ -45,3 +45,29 @@ class WorkflowService:
             dependency_run=dependency_run,
             code_understanding_run=code_understanding_run,
         )
+
+    def resume(self, project: Project) -> WorkflowResult:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.info("Pipeline resumed.")
+        logger.info("Skipping completed Stage 1.")
+        
+        state = self._code_understanding_service.get_latest_pipeline_state(project.id)
+        dependency_run = state.get("dependency_run")
+        
+        if dependency_run is not None and dependency_run.status == "completed":
+            logger.info("Skipping completed Stage 2.")
+        else:
+            logger.info("Resuming from Stage 2.")
+            dependency_run = self._dependency_service.run(project.id)
+            if dependency_run is None:
+                raise WorkflowError("Project was not available for dependency discovery")
+        
+        code_understanding_run = self._code_understanding_service.run(
+            project.id, dependency_run.id
+        )
+        return WorkflowResult(
+            project=project,
+            dependency_run=dependency_run,
+            code_understanding_run=code_understanding_run,
+        )

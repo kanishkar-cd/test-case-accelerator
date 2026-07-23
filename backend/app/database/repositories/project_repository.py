@@ -18,7 +18,14 @@ class ProjectRepository:
         self._commit_and_refresh(project)
         return project
 
-    def get_by_id(self, project_id: uuid.UUID) -> Project | None:
+    def get_by_id(
+        self,
+        project_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Project | None:
+        if for_update:
+            return self._session.get(Project, project_id, with_for_update=True)
         return self._session.get(Project, project_id)
 
     def get_all(self, skip: int = 0, limit: int = 100) -> list[Project]:

@@ -115,7 +115,32 @@ export function ProcessingPage() {
     <section className="activity-timeline"><div className="timeline-heading"><div><h2>AI activity</h2><p>Live milestones from this analysis</p></div>{job.status === 'running' && <span className="thinking"><i /><i /><i /></span>}</div>
       <div className="timeline-list">{[...job.timeline].reverse().map((activity, index) => <article key={activity.id} className={activity.status}><span className="timeline-marker">{activity.status === 'failed' ? <CircleAlert size={16} /> : activity.status === 'active' ? <Sparkles size={16} /> : <CheckCircle2 size={16} />}</span><div><strong>{activity.label}</strong><p>{activity.detail}</p></div><time>{index === 0 && job.status === 'running' ? 'Just now' : activity.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></article>)}</div>
     </section>
-    {job.status === 'failed' && <Button variant="secondary" onClick={() => navigate('/projects')}>Back to projects</Button>}
+    {job.status === 'failed' && (
+      <div style={{ display: 'flex', gap: '12px', marginTop: '16px' }}>
+        <Button
+          disabled={job.stage.startsWith('Resuming')}
+          onClick={() => {
+            const project = state.projects.find((p) => p.id === id)
+            if (project) state.resumePipeline(project)
+          }}
+        >
+          {job.stage.startsWith('Resuming') ? 'Resuming...' : 'Retry'}
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={job.stage.startsWith('Resuming')}
+          onClick={() => {
+            const project = state.projects.find((p) => p.id === id)
+            if (project) state.startPipeline(project)
+          }}
+        >
+          Restart
+        </Button>
+        <Button variant="secondary" disabled={job.stage.startsWith('Resuming')} onClick={() => navigate('/projects')}>
+          Back to projects
+        </Button>
+      </div>
+    )}
   </div></div>
 }
 

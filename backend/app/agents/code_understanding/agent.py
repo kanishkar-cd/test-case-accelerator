@@ -180,6 +180,10 @@ class StructuredOutputClient(Protocol):
         system_prompt: str,
         user_prompt: str,
         response_model: type[BaseModel],
+        max_completion_tokens: int | None = None,
+        context: object | None = None,
+        max_file_characters: int = 2500,
+        max_total_characters: int = 10000,
     ) -> BaseModel: ...
 
 
@@ -192,11 +196,17 @@ class CodeUnderstandingAgent:
     def analyze(
         self,
         context: CodeUnderstandingContext,
+        *,
+        max_file_characters: int = 2500,
+        max_total_characters: int = 10000,
     ) -> CodeUnderstandingResult:
         response = self._client.generate_structured(
             system_prompt=SYSTEM_PROMPT,
             user_prompt=build_user_prompt(context.model_dump(mode="json")),
             response_model=CodeUnderstandingResult,
+            context=context,
+            max_file_characters=max_file_characters,
+            max_total_characters=max_total_characters,
         )
         result = CodeUnderstandingResult.model_validate(response)
         allowed = self._source_endpoints(context)

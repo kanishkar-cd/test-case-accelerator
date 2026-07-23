@@ -189,13 +189,22 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run, method="save_test_verification")
         return run
 
+    def save_stage3_result(
+        self,
+        run: CodeUnderstandingRun,
+        result: dict[str, Any],
+    ) -> CodeUnderstandingRun:
+        run.result = result
+        self._commit_and_refresh(run, method="save_stage3_result")
+        return run
+
     def fail(
         self,
         run: CodeUnderstandingRun,
         error_message: str,
     ) -> CodeUnderstandingRun:
         run.status = CodeUnderstandingStatus.FAILED
-        run.result = None
+        # Retain run.result to support resume capability
         run.finished_at = datetime.now(UTC)
         run.error_message = error_message
         self._commit_and_refresh(run)

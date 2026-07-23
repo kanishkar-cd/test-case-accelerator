@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api } from '../api/client'
-import type { DependencyRun, Project, QualityLoop, TestGeneration, UnderstandingResponse, VerificationResult } from '../api/types'
+import type { DependencyRun, Project, QualityLoop, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState } from '../api/types'
 
 export interface Artifacts {
   dependency?: DependencyRun
@@ -40,7 +40,144 @@ interface AppState {
   artifactsLoading: boolean
   activities: Activity[]; record: (label: string, detail: string) => void
   uploadMode: UploadMode | null; openUpload: (mode: UploadMode) => void; closeUpload: () => void
-  jobs: Record<string, PipelineJob>; startPipeline: (project: Project) => void
+  jobs: Record<string, PipelineJob>; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
+}
+
+function reconstructJobFromState(projectId: string, projectName: string, state: PipelineState): PipelineJob | null {
+  if (!state.dependency && !state.understanding && !state.generation && !state.verification && !state.quality) {
+    return null
+  }
+
+  let stage = 'Mapping your project structure'
+  let progress = 18
+  let status: 'running' | 'complete' | 'failed' = 'running'
+  let error: string | undefined
+  let iteration = 0
+  
+  const timeline: Array<{ id: string; label: string; detail: string; at: Date; status: 'complete' | 'failed' | 'active' }> = []
+  
+  timeline.push({
+    id: 't-1',
+    label: 'Project received',
+    detail: 'Source is secure and ready for AI analysis.',
+    at: new Date(),
+    status: 'complete'
+  })
+
+  if (state.dependency) {
+    const isDone = state.dependency.status === 'completed'
+    const isFailed = state.dependency.status === 'failed'
+    
+    timeline.push({
+      id: 't-2',
+      label: isFailed ? 'Mapping failed' : isDone ? 'Project mapped' : 'Mapping project structure',
+      detail: isFailed ? 'Failed to scan files.' : isDone ? `${state.dependency.files.length} source files prepared.` : 'Scanning codebase structure.',
+      at: new Date(),
+      status: isFailed ? 'failed' : isDone ? 'complete' : 'active'
+    })
+    
+    if (isFailed) {
+      status = 'failed'
+      progress = 25
+      stage = 'Analysis stopped'
+      error = 'Dependency discovery failed'
+    } else if (isDone) {
+      progress = 36
+      stage = 'Understanding architecture'
+    }
+  }
+
+  if (state.understanding) {
+    const isDone = state.understanding.status === 'completed'
+    const isFailed = state.understanding.status === 'failed'
+    
+    timeline.push({
+      id: 't-3',
+      label: isFailed ? 'Analysis paused' : isDone ? 'Code intelligence ready' : 'Understanding architecture',
+      detail: isFailed ? 'Failed to analyze code.' : isDone ? (state.understanding.result?.project_summary ?? 'Architecture and behavior analyzed.') : 'Reading files and building assumptions.',
+      at: new Date(),
+      status: isFailed ? 'failed' : isDone ? 'complete' : 'active'
+    })
+    
+    if (isFailed) {
+      status = 'failed'
+      progress = 45
+      stage = 'Analysis stopped'
+      error = 'Code understanding analysis failed'
+    } else if (isDone) {
+      progress = 54
+      stage = 'Designing test scenarios'
+    }
+  }
+
+  if (state.generation) {
+    const isDone = state.generation.generated_test_cases.length > 0
+    
+    timeline.push({
+      id: 't-4',
+      label: isDone ? 'Test suite drafted' : 'Designing test scenarios',
+      detail: isDone ? `${state.generation.total_after_deduplication} unique test cases generated.` : 'Creating edge cases and validation plans.',
+      at: new Date(),
+      status: isDone ? 'complete' : 'active'
+    })
+    
+    if (isDone) {
+      progress = 70
+      stage = 'Validating tests'
+    }
+  }
+
+  if (state.verification) {
+    const isDone = state.verification.results.length > 0
+    
+    timeline.push({
+      id: 't-5',
+      label: isDone ? 'Evidence checked' : 'Validating tests',
+      detail: isDone ? `${state.verification.summary.verified} tests verified against source evidence.` : 'Matching actions to expected outcomes.',
+      at: new Date(),
+      status: isDone ? 'complete' : 'active'
+    })
+    
+    if (isDone) {
+      progress = 85
+      stage = 'Improving coverage'
+    }
+  }
+
+  if (state.quality) {
+    const isDone = state.quality.processing_status === 'completed'
+    iteration = state.quality.iterations
+    
+    timeline.push({
+      id: 't-6',
+      label: isDone ? 'Quality target met' : 'Improving coverage',
+      detail: isDone ? `Final quality score: ${state.quality.final_score}%.` : 'Regenerating weak areas.',
+      at: new Date(),
+      status: isDone ? 'complete' : 'active'
+    })
+    
+    if (isDone) {
+      status = 'complete'
+      progress = 100
+      stage = 'Analysis complete'
+    }
+  } else if (state.verification && state.verification.results.length > 0) {
+    status = 'complete'
+    progress = 100
+    stage = 'Analysis complete'
+  }
+
+  return {
+    projectId,
+    projectName,
+    stage,
+    progress,
+    status,
+    estimatedTime: status === 'complete' ? 'Complete' : 'About 1–3 min',
+    iteration,
+    timeline,
+    error
+  }
 }
 
 const Context = createContext<AppState | null>(null)
@@ -190,6 +327,127 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     })()
   }
 
+  const resumePipeline = (project: Project) => {
+    const projectId = project.id
+    setActiveProjectId(projectId)
+
+    const currentArtifacts = artifactsByProject[projectId] ?? {}
+    const completedStages = new Set<number>()
+    let currentStageNum = 2
+    let currentStageLabel = 'Mapping your project structure'
+    let progress = 18
+
+    completedStages.add(1)
+
+    if (currentArtifacts.dependency?.status === 'completed') {
+      completedStages.add(2)
+      currentStageNum = 3
+      currentStageLabel = 'Understanding architecture and behavior'
+      progress = 36
+    }
+    if (currentArtifacts.understanding?.status === 'completed') {
+      completedStages.add(3)
+      currentStageNum = 4
+      currentStageLabel = 'Designing high-value test scenarios'
+      progress = 54
+    }
+    if (currentArtifacts.generation) {
+      completedStages.add(4)
+      currentStageNum = 5
+      currentStageLabel = 'Validating tests against your code'
+      progress = 70
+    }
+    if (currentArtifacts.verification) {
+      completedStages.add(5)
+      currentStageNum = 6
+      currentStageLabel = 'Improving weak coverage automatically'
+      progress = 84
+    }
+
+    const resumeLabel = `Resuming from Stage ${currentStageNum}...`
+
+    setJobs((current) => {
+      const job = current[projectId]
+      return {
+        ...current,
+        [projectId]: {
+          projectId,
+          projectName: project.name,
+          stage: resumeLabel,
+          progress: progress,
+          status: 'running',
+          estimatedTime: job?.estimatedTime ?? 'About 2–4 min',
+          iteration: job?.iteration ?? 0,
+          timeline: [
+            ...(job?.timeline ?? []),
+            {
+              id: crypto.randomUUID(),
+              label: 'Pipeline resumed',
+              detail: `Continuing analysis from Stage ${currentStageNum}.`,
+              at: new Date(),
+              status: 'active',
+            }
+          ],
+        }
+      }
+    })
+
+    record('Analysis resumed', project.name)
+
+    void (async () => {
+      try {
+        const response = await api.resume(projectId)
+        const state = await api.pipelineState(projectId)
+        
+        const finalArtifacts: Artifacts = {
+          dependency: state.dependency ?? undefined,
+          understanding: state.understanding ?? undefined,
+          generation: state.generation ?? undefined,
+          verification: state.verification ?? undefined,
+          quality: state.quality ?? undefined,
+        }
+        setProjectArtifacts(projectId, finalArtifacts)
+
+        if (!completedStages.has(2) && state.dependency) {
+          addJobActivity(projectId, 'Project mapped', `${state.dependency.files.length} source files prepared for analysis.`)
+        }
+        if (!completedStages.has(3) && state.understanding) {
+          addJobActivity(projectId, 'Code intelligence ready', state.understanding.result?.project_summary ?? 'Architecture and behavior were analyzed.')
+        }
+        if (!completedStages.has(4) && state.generation) {
+          addJobActivity(projectId, 'Test suite drafted', `${state.generation.total_after_deduplication} unique test cases generated.`)
+        }
+        if (!completedStages.has(5) && state.verification) {
+          addJobActivity(projectId, 'Evidence checked', `${state.verification.summary.verified} tests verified against source evidence.`)
+        }
+        if (state.quality) {
+          addJobActivity(projectId, 'Quality target evaluated', `${state.quality.iterations} optimization iteration(s) completed.`)
+          addJobActivity(projectId, 'Workspace ready', `Final quality score: ${state.quality.final_score}%.`)
+          updateJob(projectId, {
+            stage: 'Analysis complete',
+            progress: 100,
+            status: 'complete',
+            estimatedTime: 'Complete',
+            iteration: state.quality.iterations
+          })
+          record('Analysis completed', `${project.name} reached a quality score of ${state.quality.final_score}%`)
+        } else {
+          updateJob(projectId, {
+            stage: 'Analysis complete',
+            progress: 100,
+            status: 'complete',
+            estimatedTime: 'Complete'
+          })
+        }
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Analysis could not be resumed'
+        addJobActivity(projectId, 'Analysis paused', message, 'failed')
+        updateJob(projectId, { stage: 'Analysis stopped', status: 'failed', error: message })
+        record('Analysis failed', `${project.name}: ${message}`)
+      }
+    })()
+  }
+
   useEffect(() => {
     if (!activeProjectId) return
     const projectId = activeProjectId
@@ -205,6 +463,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         verification: state.verification ?? undefined,
         quality: state.quality ?? undefined,
       })
+
+      // Reconstruct job state from backend data if it is missing or completed/failed
+      const project = projects.find((p) => p.id === projectId)
+      if (project) {
+        const reconstructed = reconstructJobFromState(projectId, project.name, state)
+        if (reconstructed) {
+          setJobs((current) => {
+            if (current[projectId] && current[projectId].status === 'running') {
+              return current
+            }
+            return {
+              ...current,
+              [projectId]: reconstructed
+            }
+          })
+        }
+      }
+
       if (state.quality?.processing_status === 'in_progress' || state.quality?.processing_status === 'partial_success') {
         timer = window.setTimeout(poll, 3000)
       }
@@ -213,13 +489,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }).finally(() => { if (!cancelled) setArtifactsLoading(false) })
     void poll()
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer) }
-  }, [activeProjectId])
+  }, [activeProjectId, projects])
 
   const value = useMemo(() => ({
     projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading,
     activities, record, uploadMode, openUpload: setUploadMode,
-    closeUpload: () => setUploadMode(null), jobs, startPipeline,
-  }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs])
+    closeUpload: () => setUploadMode(null), jobs, startPipeline, resumePipeline,
+  }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs, resumePipeline])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }
 

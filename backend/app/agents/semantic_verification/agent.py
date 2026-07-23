@@ -102,6 +102,7 @@ class TestVerificationAgent:
         test_cases: list[TestCase] | list[dict[str, Any]],
         stage3_payload: dict[str, Any],
         source_files: list[dict[str, Any]],
+        repo_root: str | None = None,
     ) -> dict[str, Any]:
         try:
             cases = [TestCase.model_validate(case) for case in test_cases]
@@ -110,7 +111,7 @@ class TestVerificationAgent:
                 "Invalid test case supplied for verification"
             ) from error
 
-        rule_results = self._rule_engine.verify(cases, stage3_payload, source_files)
+        rule_results = self._rule_engine.verify(cases, stage3_payload, source_files, repo_root=repo_root)
         self._last_provider_failure_reason = None
         low_ids = {
             item.test_case_id

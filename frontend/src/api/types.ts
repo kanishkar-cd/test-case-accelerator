@@ -156,3 +156,16 @@ export interface RuntimeValidationReport {
   skipped_tests: string[]
   results: RuntimeExecutionResult[]
 }
+
+export interface WorkflowResponse {
+  project: Project
+  dependency: {
+    run_id: string
+    status: string
+  }
+  pipeline: {
+    run_id: string
+    status: string
+    result: Record<string, unknown> | null
+  }
+}

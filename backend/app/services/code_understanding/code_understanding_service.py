@@ -22,7 +22,7 @@ from app.schemas.enums import Category
 from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
 from app.agents.quality_evaluation.agent import TestQualityEvaluationAgent
 from app.services.quality_loop_service import QualityLoopService
-from app.database.models.code_understanding import CodeUnderstandingRun
+from app.database.models.code_understanding import CodeUnderstandingRun, CodeUnderstandingStatus
 from app.database.repositories.code_understanding_repository import (
     CodeUnderstandingRepository,
 )
@@ -130,7 +130,7 @@ class CodeUnderstandingService:
         *,
         include_pipeline: bool,
     ) -> CodeUnderstandingRun:
-        project = self._project_repository.get_by_id(project_id)
+        project = self._project_repository.get_by_id(project_id, for_update=True)
         if project is None:
             raise ProjectNotFoundError("Project not found")
 
@@ -145,6 +145,26 @@ class CodeUnderstandingService:
             raise DependencyRunNotReadyError(
                 "Dependency run must be completed before code understanding"
             )
+
+        # Check if we can resume an existing run (idempotency check)
+        runs = self._code_understanding_repository.get_by_dependency_run_id(dependency_run_id)
+        if runs:
+            run = runs[0]
+            if run.status == CodeUnderstandingStatus.COMPLETED:
+                return run
+            if run.status == CodeUnderstandingStatus.RUNNING:
+                raise CodeUnderstandingError("Workflow resume is already running for this project")
+            self._code_understanding_repository.mark_running(run)
+            stage3_payload = dict(run.result or {})
+        else:
+            run = self._code_understanding_repository.create_run(
+                project_id=project_id,
+                dependency_run_id=dependency_run_id,
+                model_name=self._model_name,
+                prompt_version=self._prompt_version,
+            )
+            self._code_understanding_repository.mark_running(run)
+            stage3_payload = {}
 
         source_directory = self._resolve_source_directory(
             project_id,
@@ -164,39 +184,71 @@ class CodeUnderstandingService:
                 logger.info("CACHE HIT stage=code-understanding project_id=%s", project_id)
                 return cached_run
             logger.info("CACHE MISS stage=code-understanding project_id=%s", project_id)
-        run = self._code_understanding_repository.create_run(
-            project_id=project_id,
-            dependency_run_id=dependency_run_id,
-            model_name=self._model_name,
-            prompt_version=self._prompt_version,
-        )
 
         try:
-            self._code_understanding_repository.mark_running(run)
-            context = self._build_context(
-                project_id=project_id,
-                dependency_run_id=dependency_run_id,
-                source_directory=source_directory,
-                discovered_files=dependency_run.files,
-            )
-            result = self._agent.analyze(context)
-            # ---- Stage 4 integration ----
+            # Build context lazily only when needed by stage 3 or stage 5/6
+            context = None
+
+            # ---- Stage 3: Code Understanding ----
+            if stage3_payload and "project_summary" in stage3_payload:
+                logger.info("Skipping completed Stage 3.")
+                from app.agents.code_understanding.agent import CodeUnderstandingResult
+                stage3_clean = {k: v for k, v in stage3_payload.items() if k not in ("test_generation", "test_verification", "quality_evaluation", "quality_optimization")}
+                result = CodeUnderstandingResult.model_validate(stage3_clean)
+            else:
+                logger.info("Continuing to Stage 3.")
+                self._dependency_repository.save_analysis_status(dependency_run_id, 3, "code_understanding", "running")
+                context = self._build_context(
+                    project_id=project_id,
+                    dependency_run_id=dependency_run_id,
+                    source_directory=source_directory,
+                    discovered_files=dependency_run.files,
+                )
+                result = self._agent.analyze(
+                    context,
+                    max_file_characters=self._max_file_characters,
+                    max_total_characters=self._max_total_characters,
+                )
+                stage3_payload = result.model_dump(mode="json")
+                self._code_understanding_repository.save_stage3_result(run, stage3_payload)
+                self._dependency_repository.save_analysis_status(dependency_run_id, 3, "code_understanding", "completed")
+
+            # ---- Stage 4: Test Generation ----
             test_gen_agent = self._test_generation_agent if include_pipeline else None
-            # Convert Stage 3 result to plain dict for the agent
-            stage3_payload = result.model_dump(mode="json")
-            stage4_output = (
-                test_gen_agent.generate(stage3_payload)
-                if test_gen_agent is not None
-                else None
-            )
-            # Append Stage 4 output to the payload
-            if stage4_output is not None:
-                stage3_payload["test_generation"] = stage4_output
-                if self._quality_loop_service is not None:
+            stage4_output = None
+            if test_gen_agent is not None:
+                if stage3_payload.get("test_generation") is not None:
+                    logger.info("Skipping completed Stage 4.")
+                    stage4_output = stage3_payload["test_generation"]
+                else:
+                    logger.info("Continuing to Stage 4.")
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 4, "test_generation", "running")
+                    stage4_output = test_gen_agent.generate(stage3_payload)
+                    stage3_payload["test_generation"] = stage4_output
+                    self._code_understanding_repository.save_test_generation(run, stage4_output)
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 4, "test_generation", "completed")
+
+            # ---- Stage 5 & 6: Test Verification & Quality Loop ----
+            if include_pipeline and stage4_output is not None:
+                if stage3_payload.get("quality_optimization") is not None:
+                    logger.info("Skipping completed Stage 5 & 6.")
+                elif self._quality_loop_service is not None:
+                    logger.info("Continuing to Stage 5 & 6 (Quality Loop).")
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "running")
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 6, "quality_optimization", "running")
+                    
+                    if context is None:
+                        context = self._build_context(
+                            project_id=project_id,
+                            dependency_run_id=dependency_run_id,
+                            source_directory=source_directory,
+                            discovered_files=dependency_run.files,
+                        )
                     quality = self._quality_loop_service.run(
                         result.model_dump(mode="json"),
                         [item.model_dump(mode="json") for item in context.files],
                         stage4_output,
+                        repo_root=str(source_directory),
                     )
                     stage3_payload["test_generation"] = (
                         quality.test_generation.model_dump(mode="json")
@@ -210,14 +262,33 @@ class CodeUnderstandingService:
                     stage3_payload["quality_optimization"] = quality.model_dump(
                         mode="json"
                     )
+                    
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "completed")
+                    self._dependency_repository.save_analysis_status(dependency_run_id, 6, "quality_optimization", "completed")
                 elif self._test_verification_agent is not None:
-                    stage3_payload["test_verification"] = (
-                        self._test_verification_agent.verify(
-                            stage4_output["generated_test_cases"],
-                            result.model_dump(mode="json"),
-                            [item.model_dump(mode="json") for item in context.files],
+                    if stage3_payload.get("test_verification") is not None:
+                        logger.info("Skipping completed Stage 5.")
+                    else:
+                        logger.info("Continuing to Stage 5.")
+                        self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "running")
+                        if context is None:
+                            context = self._build_context(
+                                project_id=project_id,
+                                dependency_run_id=dependency_run_id,
+                                source_directory=source_directory,
+                                discovered_files=dependency_run.files,
+                            )
+                        stage3_payload["test_verification"] = (
+                            self._test_verification_agent.verify(
+                                stage4_output["generated_test_cases"],
+                                result.model_dump(mode="json"),
+                                [item.model_dump(mode="json") for item in context.files],
+                                repo_root=str(source_directory),
+                            )
                         )
-                    )
+                        self._code_understanding_repository.save_test_verification(run, stage3_payload["test_verification"])
+                        self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "completed")
+
             completed_run = self._code_understanding_repository.complete(
                 run,
                 stage3_payload,
@@ -238,8 +309,6 @@ class CodeUnderstandingService:
                         project_id,
                     )
             return completed_run
-            # --------------------------------
-            # --------------------------------
         except Exception as error:
             self._code_understanding_repository.fail(
                 run,

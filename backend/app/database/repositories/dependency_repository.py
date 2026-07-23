@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,6 +65,70 @@ class DependencyRepository:
         run.status = "failed"
         run.finished_at = datetime.now(UTC)
         self._commit_and_refresh(run)
+
+    def save_analysis_status(
+        self,
+        run_id: uuid.UUID,
+        stage_number: int,
+        step: str,
+        status: str,
+        error_message: str | None = None,
+    ) -> None:
+        from app.database.models.analysis_status import AnalysisStatus
+        statement = (
+            select(AnalysisStatus)
+            .where(
+                AnalysisStatus.run_id == run_id,
+                AnalysisStatus.step == step,
+            )
+        )
+        entry = self._session.scalar(statement)
+        now = datetime.now(UTC)
+        if entry is None:
+            entry = AnalysisStatus(
+                run_id=run_id,
+                stage_number=stage_number,
+                step=step,
+                status=status,
+                retry_count=0,
+                started_at=now if status == "running" else None,
+                completed_at=now if status == "completed" else None,
+                error_message=error_message,
+            )
+            self._session.add(entry)
+        else:
+            if status == "running" and entry.status in ("failed", "completed"):
+                entry.retry_count += 1
+                entry.started_at = now
+                entry.completed_at = None
+            elif status == "completed":
+                entry.completed_at = now
+            
+            entry.status = status
+            entry.stage_number = stage_number
+            if error_message is not None:
+                entry.error_message = error_message
+            entry.updated_at = now
+        try:
+            self._session.commit()
+        except SQLAlchemyError:
+            self._session.rollback()
+            raise
+
+    def get_analysis_status(
+        self,
+        run_id: uuid.UUID,
+        step: str,
+    ) -> Any | None:
+        from app.database.models.analysis_status import AnalysisStatus
+        statement = (
+            select(AnalysisStatus)
+            .where(
+                AnalysisStatus.run_id == run_id,
+                AnalysisStatus.step == step,
+            )
+        )
+        return self._session.scalar(statement)
 
     def _commit_and_refresh(self, run: DependencyRun) -> None:
         try:

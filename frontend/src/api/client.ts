@@ -1,4 +1,4 @@
-import type { DependencyResponse, DependencyRun, PipelineState, Project, ProjectList, QualityLoop, RuntimeValidationReport, RuntimeValidationRun, TestGeneration, UnderstandingResponse, VerificationResult } from './types'
+import type { DependencyResponse, DependencyRun, PipelineState, Project, ProjectList, QualityLoop, RuntimeValidationReport, RuntimeValidationRun, TestGeneration, UnderstandingResponse, VerificationResult, WorkflowResponse } from './types'
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api'
 
@@ -40,4 +40,5 @@ export const api = {
   startRuntimeValidation: (projectId: string, runId: string, baseUrl: string) => request<RuntimeValidationRun>(`/projects/${projectId}/runtime-validation`, json({ code_understanding_run_id: runId, base_url: baseUrl })),
   runtimeValidation: (runId: string) => request<RuntimeValidationRun>(`/runtime-validations/${runId}`),
   runtimeValidationReport: (runId: string) => request<RuntimeValidationReport>(`/runtime-validations/${runId}/report`),
+  resume: (projectId: string) => request<WorkflowResponse>(`/workflows/${projectId}/resume`, { method: 'POST' }),
 }

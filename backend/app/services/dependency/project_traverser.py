@@ -36,9 +36,23 @@ class ProjectTraverser:
         if not root.is_dir():
             raise FileNotFoundError(f"Project source directory not found: {root}")
 
+        ignored_parts = {
+            ".venv", "venv", "site-packages", "__pycache__", ".git",
+            "node_modules", "dist", "build", ".pytest_cache", ".idea",
+            ".vscode", "egg-info", "htmlcov", ".mypy_cache"
+        }
+
         for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
             relative_path = path.relative_to(root)
-            if path.is_file() and is_source_file(path) and not any(
-                relative_path.match(pattern) for pattern in self.ignore_patterns
-            ):
+            
+            # Filter out files inside dependency/generated folders
+            if any(part in ignored_parts for part in relative_path.parts):
+                continue
+                
+            if any(relative_path.match(pattern) for pattern in self.ignore_patterns):
+                continue
+                
+            if is_source_file(path):
                 yield path

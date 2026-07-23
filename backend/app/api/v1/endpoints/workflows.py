@@ -1,5 +1,6 @@
 """End-to-end Stage 1-5 workflow endpoints."""
 
+import uuid
 import zipfile
 from typing import Annotated, Callable
 
@@ -14,6 +15,7 @@ from app.agents.semantic_verification.agent import TestVerificationError
 from app.dependencies.project import (
     GitHubCloneServiceDependency,
     UploadServiceDependency,
+    ProjectRepositoryDependency,
 )
 from app.dependencies.workflow import WorkflowServiceDependency
 from app.schemas.project import GitHubProjectCreateRequest, ProjectResponse
@@ -70,6 +72,44 @@ def run_github_workflow(
         ),
         workflow_service,
     )
+
+
+@router.post(
+    "/{project_id}/resume",
+    response_model=WorkflowResponse,
+    summary="Resume pipeline execution for a project",
+)
+def resume_workflow(
+    project_id: uuid.UUID,
+    project_repository: ProjectRepositoryDependency,
+    workflow_service: WorkflowServiceDependency,
+) -> WorkflowResponse:
+    project = project_repository.get_by_id(project_id)
+    if project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
+    
+    try:
+        return _response(workflow_service.resume(project))
+    except (zipfile.BadZipFile, ValueError, NoSupportedSourceFilesError) as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(error)) from error
+    except (GitHubCloneError, OpenAIError, StructuredOutputClientError) as error:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "Workflow provider failed"
+        ) from error
+    except (TestGenerationError, TestVerificationError) as error:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "Workflow provider failed"
+        ) from error
+    except (WorkflowError, CodeUnderstandingError, FileNotFoundError) as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Database operation failed"
+        ) from error
+    except (OSError, ValidationError) as error:
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Workflow failed"
+        ) from error
 
 
 def _execute_workflow(
