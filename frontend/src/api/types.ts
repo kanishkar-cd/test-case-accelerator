@@ -45,7 +45,11 @@ export interface Stage3Result {
   quality_evaluation?: QualityEvaluation
   quality_optimization?: QualityLoop
 }
-export interface UnderstandingResponse { run_id: string; status: string; result: Stage3Result | null }
+export interface UnderstandingResponse {
+  run_id: string; status: string; result: Stage3Result | null
+  failed_stage?: string | null; failure_reason?: string | null
+  retry_count?: number; last_successful_stage?: string | null
+}
 
 export interface PipelineState {
   project_id: string
@@ -54,6 +58,11 @@ export interface PipelineState {
   generation: TestGeneration | null
   verification: VerificationResult | null
   quality: QualityLoop | null
+  failed_stage?: string | null
+  failure_reason?: string | null
+  retry_count?: number
+  last_successful_stage?: string | null
+  resumed_stage?: string | null
 }
 
 export interface TestCase {

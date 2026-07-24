@@ -8,6 +8,9 @@ from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingRunNotReadyError,
     CodeUnderstandingService,
 )
+from app.database.repositories.code_understanding_repository import (
+    CodeUnderstandingRepository,
+)
 
 
 def _service_with_run(run):
@@ -158,3 +161,56 @@ def test_execute_understanding_rejects_concurrent_running_run() -> None:
     
     with pytest.raises(CodeUnderstandingError, match="resume is already running"):
         service._execute_understanding(project_id, dependency_run_id, include_pipeline=True)
+
+
+def test_retry_resumes_same_failed_run_and_increments_attempt() -> None:
+    run = Mock(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        dependency_run_id=uuid.uuid4(),
+        status="failed",
+        failed_stage="stage_3",
+    )
+    service = _service_with_run(run)
+    service._execute_understanding = Mock(return_value=run)
+
+    assert service.retry(run.id) is run
+
+    service._code_understanding_repository.prepare_retry.assert_called_once_with(run)
+    service._execute_understanding.assert_called_once_with(
+        run.project_id,
+        run.dependency_run_id,
+        include_pipeline=True,
+        resume_run_id=run.id,
+    )
+
+
+def test_retry_rejects_completed_run() -> None:
+    run = Mock(status="completed")
+    service = _service_with_run(run)
+
+    with pytest.raises(CodeUnderstandingRunNotReadyError):
+        service.retry(uuid.uuid4())
+
+
+def test_retry_preserves_completed_stages_and_resets_only_downstream() -> None:
+    run = Mock(
+        failed_stage="stage_5",
+        result={
+            "project_summary": "keep",
+            "test_generation": {"generated_test_cases": [{"id": "TC-1"}]},
+            "test_verification": {"partial": True},
+            "quality_optimization": {"stale": True},
+            "runtime_execution_plan": {"stale": True},
+        },
+        retry_count=1,
+    )
+    repository = CodeUnderstandingRepository(Mock())
+
+    repository.prepare_retry(run)
+
+    assert run.retry_count == 2
+    assert run.result == {
+        "project_summary": "keep",
+        "test_generation": {"generated_test_cases": [{"id": "TC-1"}]},
+    }

@@ -38,6 +38,22 @@ class CacheKeyBuilder:
         """
         return f"code-understanding:{project_id}:{content_hash}"
 
+    @staticmethod
+    def provider_response(project_id: str | UUID, content_hash: str) -> str:
+        return f"code-provider:{project_id}:{content_hash}"
+
+    @staticmethod
+    def enriched_stage3(project_id: str | UUID, content_hash: str) -> str:
+        return f"code-enriched:{project_id}:{content_hash}"
+
+    @staticmethod
+    def runtime_preparation(project_id: str | UUID, content_hash: str) -> str:
+        return f"runtime-preparation:{project_id}:{content_hash}"
+
+    @staticmethod
+    def quality_checkpoint(project_id: str | UUID, run_id: str | UUID) -> str:
+        return f"quality-checkpoint:{project_id}:{run_id}"
+
     @classmethod
     def test_generation(cls, run_id: str | UUID) -> str:
         """Return a test-generation key for the supplied run identifier."""

@@ -52,6 +52,34 @@ def test_repository_persists_complete_optimization_without_losing_stage3() -> No
     session.refresh.assert_called_once_with(run)
 
 
+def test_repository_persists_runtime_plan_without_losing_stage_artifacts() -> None:
+    session = Mock()
+    repository = CodeUnderstandingRepository(session)
+    run = Mock(spec=CodeUnderstandingRun)
+    run.id = uuid.uuid4()
+    run.result = {
+        "project_summary": "Preserve me",
+        "quality_optimization": {"optimized_test_suite": []},
+    }
+    plan = {
+        "targets": [],
+        "issues": [],
+        "total_tests": 0,
+        "prepared_tests": 0,
+        "unresolved_tests": 0,
+    }
+
+    repository.save_runtime_execution_plan(run, plan)
+
+    assert run.result["project_summary"] == "Preserve me"
+    assert run.result["quality_optimization"] == {
+        "optimized_test_suite": []
+    }
+    assert run.result["runtime_execution_plan"] == plan
+    session.commit.assert_called_once()
+    session.refresh.assert_called_once_with(run)
+
+
 def test_repository_logs_and_preserves_database_exception(caplog) -> None:
     session = Mock()
     failure = SQLAlchemyError("commit failed")
@@ -159,3 +187,4 @@ def test_optimization_service_persists_loop_result() -> None:
     repository.save_quality_optimization.assert_called_once_with(
         run, _optimization()
     )
+    repository.save_runtime_execution_plan.assert_called_once()

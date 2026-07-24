@@ -39,12 +39,20 @@ class Settings(BaseSettings):
         )
     )
     redis_url: RedisDsn = Field(default="redis://localhost:6379/0")
+    stage3_provider_cache_ttl_seconds: int = Field(default=21_600, gt=0)
+    stage3_enrichment_cache_ttl_seconds: int = Field(default=21_600, gt=0)
+    runtime_preparation_cache_ttl_seconds: int = Field(default=43_200, gt=0)
+    pipeline_checkpoint_cache_ttl_seconds: int = Field(default=43_200, gt=0)
     groq_api_key: SecretStr | None = Field(default=None, repr=False)
     groq_model: str = Field(default="openai/gpt-oss-20b", min_length=1)
     cerebras_api_key: SecretStr | None = Field(default=None, repr=False)
     cerebras_model: str = Field(default="gpt-oss-120b", min_length=1)
     primary_llm_provider: str = Field(default="groq", pattern="^(groq|cerebras)$")
     fallback_llm_provider: str = Field(default="cerebras", pattern="^(groq|cerebras)$")
+    provider_failover_threshold_seconds: float = Field(default=30.0, ge=0)
+    max_provider_retries: int = Field(default=2, ge=0, le=5)
+    enable_provider_failover: bool = True
+    enable_stage3_cache: bool = True
     groq_model_max_output_tokens: int = Field(default=65_536, gt=0)
     groq_tokens_per_minute: int = Field(default=8_000, gt=0)
     groq_requests_per_minute: int = Field(default=30, gt=0)
@@ -65,7 +73,7 @@ class Settings(BaseSettings):
     test_generation_estimated_tokens_per_case: int = Field(default=650, ge=100)
     test_generation_safe_output_tokens: int = Field(default=12_000, ge=1_000, le=32_000)
     test_quality_threshold: float = Field(default=80.0, ge=0, le=100)
-    test_quality_max_iterations: int = Field(default=3, ge=1, le=10)
+    test_quality_max_iterations: int = Field(default=2, ge=1, le=2)
     test_quality_minimum_improvement_delta: float = Field(
         default=2.0, ge=0, le=100
     )

@@ -10,6 +10,7 @@ from app.agents.code_understanding.agent import (
     CodeUnderstandingResult,
 )
 from app.agents.semantic_verification.agent import TestVerificationAgent as VerificationAgent
+from app.agents.semantic_verification.rule_engine import VerificationRuleEngine
 from app.agents.test_generation.deduplicator import Deduplicator
 from app.agents.test_generation.test_generation_agent import TestGenerationAgent as GenerationAgent
 from app.schemas.test_case import TestCase as Case, TestCaseBatch as CaseBatch
@@ -67,6 +68,137 @@ def test_evidence_resolves_invoked_create_account_not_traced_get_balance() -> No
     assert not any(item["symbol"] == "get_balance" for item in evidence)
 
 
+def test_symbol_resolution_does_not_map_verify_password_to_hash_password() -> None:
+    sources = [{
+        "path": "auth.py",
+        "content": (
+            "def hash_password(value):\n    return 'hash'\n\n"
+            "def verify_password(value, hashed):\n"
+            "    return value == hashed\n"
+        ),
+    }]
+    target = case(
+        title="Verify password",
+        steps=["Call verify_password('secret', 'hash')"],
+        expected_results=["Returns false"],
+        traceability={"file": "auth.py", "symbol": "verify_password"},
+    )
+
+    result = VerificationRuleEngine().verify([target], {}, sources)[0]
+
+    assert result.evidence
+    assert {item.symbol for item in result.evidence} == {"verify_password"}
+
+
+def test_exception_class_resolution_does_not_map_to_endpoint_handler() -> None:
+    sources = [{
+        "path": "account.py",
+        "content": (
+            "class AccountNotFoundException(Exception):\n    pass\n\n"
+            "def register():\n    return True\n"
+        ),
+    }]
+    target = case(
+        title="AccountNotFoundException is defined",
+        steps=["Inspect AccountNotFoundException"],
+        expected_results=["Exception class exists"],
+        traceability={
+            "file": "account.py",
+            "symbol": "AccountNotFoundException",
+        },
+    )
+
+    result = VerificationRuleEngine().verify([target], {}, sources)[0]
+
+    assert result.status == "Verified"
+    assert {item.symbol for item in result.evidence} == {
+        "AccountNotFoundException"
+    }
+
+
+def test_endpoint_metadata_promotes_framework_default_behavior() -> None:
+    sources = [{
+        "path": "api.py",
+        "content": (
+            "def get_account():\n"
+            "    return {'active': True}\n"
+        ),
+    }]
+    stage3 = {"api_endpoints": [{
+        "method": "GET", "route": "/accounts", "handler": "get_account",
+        "file": "api.py", "response_model": "AccountResponse",
+        "success_status_codes": [], "error_status_codes": [],
+        "exception_status_mappings": [],
+    }]}
+    target = case(
+        title="Get account returns HTTP 200",
+        steps=["Send GET /accounts"],
+        expected_results=["HTTP 200 is returned"],
+        traceability={
+            "file": "api.py", "symbol": "get_account",
+            "route": "/accounts", "method": "GET",
+        },
+    )
+
+    result = VerificationRuleEngine().verify([target], stage3, sources)[0]
+
+    assert result.status == "Verified"
+    assert any(
+        item.check == "endpoint_behavior" and item.status == "Verified"
+        for item in result.findings
+    )
+
+
+def test_password_helper_call_proves_boolean_behavior() -> None:
+    sources = [{
+        "path": "auth.py",
+        "content": (
+            "def verify_password(plain, hashed):\n"
+            "    return pwd_context.verify(plain, hashed)\n"
+        ),
+    }]
+    target = case(
+        title="Verify matching password",
+        steps=["Call verify_password('secret', 'hash')"],
+        expected_results=["Returns true"],
+        traceability={"file": "auth.py", "symbol": "verify_password"},
+    )
+
+    result = VerificationRuleEngine().verify([target], {}, sources)[0]
+
+    assert result.status == "Verified"
+    assert "password verification helper" in next(
+        item.detail for item in result.findings
+        if item.check == "behavior_semantics"
+    )
+
+
+def test_exception_constructor_status_is_verified_directly() -> None:
+    sources = [{
+        "path": "errors.py",
+        "content": (
+            "class AccountNotFoundException(HTTPException):\n"
+            "    def __init__(self):\n"
+            "        super().__init__(status_code=404, detail='missing')\n"
+        ),
+    }]
+    target = case(
+        title="AccountNotFoundException returns HTTP 404",
+        steps=["Inspect AccountNotFoundException"],
+        expected_results=["HTTP 404 is returned"],
+        traceability={
+            "file": "errors.py", "symbol": "AccountNotFoundException",
+        },
+    )
+
+    result = VerificationRuleEngine().verify([target], {}, sources)[0]
+
+    assert result.status == "Verified"
+    assert {item.symbol for item in result.evidence} == {
+        "AccountNotFoundException"
+    }
+
+
 def test_non_web_project_discards_hallucinated_http_tests() -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch(test_cases=[
@@ -79,13 +211,13 @@ def test_non_web_project_discards_hallucinated_http_tests() -> None:
     assert result["generated_test_cases"] == []
 
 
-def test_semantic_duplicates_for_email_and_phone_are_removed() -> None:
+def test_semantic_email_duplicates_are_removed_without_collapsing_phone_values() -> None:
     email_one = case(id="E1", title="Reject user@examplecom", description="validate_email user@examplecom", steps=["Call validate_email('user@examplecom')"], expected_results=["Returns false"], traceability={"symbol": "validate_email"})
     email_two = case(id="E2", title="Reject user@example", description="validate_email user@example", steps=["Call validate_email('user@example')"], expected_results=["Returns false"], traceability={"symbol": "validate_email"})
     phone_one = case(id="P1", title="Accept phone 1234567890", description="validate_phone 1234567890", steps=["Call validate_phone('1234567890')"], expected_results=["Returns true"], traceability={"symbol": "validate_phone"})
     phone_two = case(id="P2", title="Accept phone 9876543210", description="validate_phone 9876543210", steps=["Call validate_phone('9876543210')"], expected_results=["Returns true"], traceability={"symbol": "validate_phone"})
     unique = Deduplicator().deduplicate([email_one, email_two, phone_one, phone_two])
-    assert [item.id for item in unique] == ["E1", "P1"]
+    assert [item.id for item in unique] == ["E1", "P1", "P2"]
 
 
 def test_verified_record_requires_content_and_evidence() -> None:
@@ -156,7 +288,7 @@ def test_login_explicit_false_returns_are_detected(expected: str) -> None:
         if item["check"] == "behavior_semantics"
     )
     assert finding["status"] == "Verified"
-    assert "explicitly present" in finding["detail"]
+    assert "guarded success/failure control flow" in finding["detail"]
 
 
 def test_implicit_key_error_and_explicit_value_error_are_proven() -> None:
@@ -213,6 +345,72 @@ def test_cross_batch_business_scenario_duplicates_are_collapsed() -> None:
     ]
     unique = Deduplicator().deduplicate(scenarios)
     assert [item.id for item in unique] == ["TC-002", "TC-011", "TC-012", "TC-006"]
+
+
+def test_deduplication_preserves_numeric_boundaries_and_test_categories() -> None:
+    scenarios = [
+        case(
+            id="B-0", title="Minimum balance 0",
+            description="transfer at minimum balance 0",
+            steps=["Call transfer(0)"], category="boundary",
+            traceability={"symbol": "transfer"},
+            expected_results=["Returns true"],
+        ),
+        case(
+            id="B-100", title="Maximum balance 100",
+            description="transfer at maximum balance 100",
+            steps=["Call transfer(100)"], category="boundary",
+            traceability={"symbol": "transfer"},
+            expected_results=["Returns true"],
+        ),
+        case(
+            id="N-1", title="Reject negative transfer",
+            description="transfer rejects -1",
+            steps=["Call transfer(-1)"], category="negative",
+            traceability={"symbol": "transfer"},
+            expected_results=["Returns false"],
+        ),
+        case(
+            id="S-1", title="Block unauthorized transfer",
+            description="transfer rejects unauthorized input",
+            steps=["Call transfer(-1) without authorization"], category="security",
+            traceability={"symbol": "transfer"},
+            expected_results=["Returns false"],
+        ),
+        case(
+            id="E-1", title="Missing account exception",
+            description="transfer from missing account",
+            steps=["Call transfer(-1) for missing account"],
+            category="exception/integration",
+            traceability={"symbol": "transfer"},
+            expected_results=["Raises KeyError"],
+        ),
+    ]
+
+    unique = Deduplicator().deduplicate(scenarios)
+
+    assert [item.id for item in unique] == [
+        "B-0", "B-100", "N-1", "S-1", "E-1"
+    ]
+
+
+def test_deduplication_still_removes_true_duplicate_behavior() -> None:
+    first = case(
+        id="D-1", title="Reject missing receiver",
+        description="transfer to missing receiver",
+        steps=["Transfer to an unknown receiver"], category="negative",
+        traceability={"symbol": "transfer"},
+        expected_results=["Raises KeyError"],
+    )
+    duplicate = case(
+        id="D-2", title="Unknown recipient",
+        description="transfer when recipient does not exist",
+        steps=["Call transfer for a nonexistent recipient"], category="negative",
+        traceability={"symbol": "transfer"},
+        expected_results=["Raises KeyError"],
+    )
+
+    assert Deduplicator().deduplicate([first, duplicate]) == [first]
 
 
 def test_semantic_fallback_majority_emits_structured_warning(caplog) -> None:

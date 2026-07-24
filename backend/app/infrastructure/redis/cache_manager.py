@@ -238,6 +238,18 @@ class CacheManager:
             )
             return 0
 
+    def clear_project(self, project_id: str) -> int:
+        """Invalidate every content-addressed pipeline artifact for a project."""
+        resources = (
+            "code-understanding", "code-provider", "code-enriched",
+            "test-generation", "verification", "quality",
+            "quality-checkpoint", "runtime-preparation",
+        )
+        return sum(
+            self.clear_prefix(f"{resource}:{project_id}:")
+            for resource in resources
+        )
+
 
 @lru_cache(maxsize=1)
 def get_cache_manager() -> CacheManager:

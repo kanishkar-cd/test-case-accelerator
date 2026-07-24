@@ -9,6 +9,7 @@ from app.agents.test_generation.test_generation_agent import (
     TestGenerationAgent as GenerationAgent,
     TestGenerationError as GenerationError,
 )
+from app.agents.test_generation.traceability_mapper import TraceabilityMapper
 from app.schemas.test_case import TestCaseBatch as CaseBatch
 from app.agents.semantic_verification.agent import (
     TestVerificationAgent as VerificationAgent,
@@ -71,17 +72,41 @@ def test_generation_uses_json_object_and_preserves_valid_classification() -> Non
     request = provider.generate_structured.call_args.kwargs
     assert request["response_model"] is CaseBatch
     assert "Application lifecycle behavior was detected" not in request["user_prompt"]
-    assert result["generated_test_cases"][0]["category"] == "positive"
-    assert result["generated_test_cases"][0]["priority"] == "medium"
+    assert result["generated_test_cases"][0]["category"] == "exception/integration"
+    assert result["generated_test_cases"][0]["priority"] == "high"
     assert result["generated_test_cases"][0]["severity"] == "major"
     assert result["generated_test_cases"][0]["traceability"] == {
-        "priority_rule": "category: positive",
         "api_routes": [],
         "business_rules": [],
         "execution_flows": [],
         "source_files": [],
         "symbols": [],
     }
+
+
+@pytest.mark.parametrize(
+    ("category", "priority", "severity"),
+    [(None, None, None), ("unsupported", "urgent", "unknown")],
+)
+def test_post_processing_falls_back_for_missing_or_invalid_classification(
+    category, priority, severity,
+) -> None:
+    case = CaseBatch.model_validate(
+        {"test_cases": [_case(category="positive", priority="low", severity="major")]}
+    ).test_cases[0].model_copy(
+        update={
+            "category": category,
+            "priority": priority,
+            "severity": severity,
+        }
+    )
+
+    result = GenerationAgent(client=Mock())._post_process([case], {})
+
+    assert result[0].category.value == "positive"
+    assert result[0].priority.value == "medium"
+    assert result[0].severity.value == "minor"
+    assert result[0].traceability["priority_rule"] == "category: positive"
 
 
 def test_parser_accepts_legacy_array_and_rejects_malformed_object() -> None:
@@ -111,6 +136,48 @@ def test_deduplication_normalizes_title_and_steps() -> None:
 
     assert result["total_generated"] == 2
     assert result["total_after_deduplication"] == 1
+
+
+def test_post_processing_emits_one_metadata_consistent_canonical_scenario() -> None:
+    provider_cases = CaseBatch.model_validate({"test_cases": [
+        _case(
+            id="LOGIN-201", title="Login with matching credentials",
+            description="POST /login using valid credentials",
+            steps=["POST /login with the correct password"],
+            expected_results=["HTTP 201 is returned"],
+            traceability={"route": "/login", "method": "POST"},
+        ),
+        _case(
+            id="LOGIN-200", title="Successful login",
+            description="POST /login using correct password",
+            steps=["POST /login with matching credentials"],
+            expected_results=["HTTP 200 is returned"],
+            traceability={"route": "/login", "method": "POST"},
+        ),
+        _case(
+            id="LOGIN-DUP", title="Valid credentials are accepted",
+            description="POST /login with matching credentials",
+            steps=["Call login with the correct password"],
+            expected_results=["HTTP 200 is returned"],
+            traceability={"route": "/login", "method": "POST"},
+        ),
+    ]}).test_cases
+    stage3 = {
+        "api_endpoints": [{
+            "route": "/login", "method": "POST", "handler": "login",
+            "file": "auth.py", "success_status_codes": [200],
+            "error_status_codes": [401],
+        }],
+        "test_targets": [{
+            "symbol": "login", "file": "auth.py",
+            "signature": "login(username, password)",
+        }],
+    }
+
+    result = GenerationAgent(client=Mock())._post_process(provider_cases, stage3)
+
+    assert [item.id for item in result] == ["LOGIN-200"]
+    assert result[0].traceability["route"] == "/login"
 
 
 def test_generation_maps_stage_three_traceability_consumed_by_stage_five() -> None:
@@ -193,6 +260,140 @@ def test_generation_maps_stage_three_traceability_consumed_by_stage_five() -> No
     assert checks["file_exists"] == "Verified"
     assert checks["symbol_exists"] == "Verified"
     assert checks["endpoint_exists"] == "Verified"
+
+
+def test_traceability_primary_fields_require_exact_or_confident_match() -> None:
+    stage3 = {
+        "test_targets": [{
+            "symbol": "create_project",
+            "signature": "create_project(data: ProjectCreate)",
+            "file": "app/projects.py",
+            "behavior": "Persist a new project",
+        }],
+        "analyzed_files": [{
+            "path": "app/projects.py",
+            "purpose": "Project persistence",
+            "key_symbols": ["create_project"],
+        }],
+        "api_endpoints": [{
+            "method": "POST", "route": "/projects",
+            "handler": "create_project", "file": "app/projects.py",
+        }],
+    }
+    unrelated = CaseBatch.model_validate({
+        "test_cases": [_case(
+            title="Validate a record",
+            description="Persist an ordinary record",
+            steps=["Submit a record"],
+        )]
+    }).test_cases[0]
+
+    conservative = TraceabilityMapper(confidence_threshold=0.6).map(
+        [unrelated], stage3
+    )[0].traceability
+    permissive = TraceabilityMapper(confidence_threshold=0.1).map(
+        [unrelated], stage3
+    )[0].traceability
+
+    assert not {"file", "symbol", "route"}.intersection(conservative)
+    assert permissive["file"] == "app/projects.py"
+
+
+def test_traceability_precedence_and_valid_explicit_metadata() -> None:
+    stage3 = {
+        "test_targets": [
+            {
+                "symbol": "create_project",
+                "signature": "create_project(data: ProjectCreate)",
+                "file": "app/projects.py",
+            },
+            {
+                "symbol": "archive_project",
+                "signature": "archive_project(project_id: int)",
+                "file": "app/archive.py",
+            },
+        ],
+        "analyzed_files": [{
+            "path": "app/archive.py",
+            "purpose": "Archival",
+            "key_symbols": ["archive_project"],
+        }],
+        "api_endpoints": [{
+            "method": "POST", "route": "/projects",
+            "handler": "create_project", "file": "app/projects.py",
+        }],
+    }
+    explicit_target = CaseBatch.model_validate({
+        "test_cases": [_case(
+            title="Create project",
+            description="Call create_project through POST /projects",
+            steps=["Invoke create_project"],
+        )]
+    }).test_cases[0]
+    explicit_file = CaseBatch.model_validate({
+        "test_cases": [_case(
+            id="TC-2", title="Archive project",
+            description="Exercise app/archive.py",
+            steps=["Use the analyzed file"],
+        )]
+    }).test_cases[0]
+    valid_existing = CaseBatch.model_validate({
+        "test_cases": [_case(
+            id="TC-3", title="Existing trace",
+            traceability={
+                "file": "app/projects.py",
+                "symbol": "create_project",
+                "route": "/projects",
+            },
+        )]
+    }).test_cases[0]
+
+    target_trace, file_trace, existing_trace = [
+        item.traceability
+        for item in TraceabilityMapper().map(
+            [explicit_target, explicit_file, valid_existing], stage3
+        )
+    ]
+
+    assert target_trace["symbol"] == "create_project"
+    assert target_trace["file"] == "app/projects.py"
+    assert target_trace["route"] == "/projects"
+    assert file_trace["file"] == "app/archive.py"
+    assert "symbol" not in file_trace
+    assert {
+        key: existing_trace[key] for key in ("file", "symbol", "route")
+    } == {
+        key: valid_existing.traceability[key]
+        for key in ("file", "symbol", "route")
+    }
+
+
+def test_traceability_discards_invalid_primary_without_guessing() -> None:
+    stage3 = {
+        "test_targets": [{
+            "symbol": "create_project", "file": "app/projects.py",
+            "behavior": "Persist a new project",
+        }],
+        "api_endpoints": [{
+            "method": "POST", "route": "/projects",
+            "handler": "create_project", "file": "app/projects.py",
+        }],
+    }
+    case = CaseBatch.model_validate({
+        "test_cases": [_case(
+            title="Unrelated operation",
+            description="No matching implementation details",
+            traceability={
+                "file": "guessed.py",
+                "symbol": "guessed_symbol",
+                "route": "/guessed",
+            },
+        )]
+    }).test_cases[0]
+
+    trace = TraceabilityMapper().map([case], stage3)[0].traceability
+
+    assert not {"file", "symbol", "route"}.intersection(trace)
 
 
 def test_generation_runs_completion_pass_for_uncovered_branch() -> None:
@@ -388,13 +589,13 @@ def test_generation_requests_only_detected_application_lifecycle_tests() -> None
     GenerationAgent(client=provider).generate(stage3)
 
     prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
-    assert "Application lifecycle behavior was detected" in prompt
-    assert '"type": "application_initialization"' in prompt
-    assert '"type": "startup_event"' in prompt
-    assert '"type": "router_registration"' in prompt
-    assert '"type": "dependency_initialization"' in prompt
-    assert '"type": "database_service_startup"' in prompt
-    assert "do not invent" in prompt
+    assert "application_initialization" in prompt
+    assert "startup_event" in prompt
+    assert "router_registration" in prompt
+    assert "dependency_initialization" in prompt
+    assert "database_service_startup" in prompt
+    assert '"execution_flows"' not in prompt
+    assert '"entrypoints"' not in prompt
 
 
 def test_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
@@ -413,15 +614,14 @@ def test_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
     GenerationAgent(client=provider).generate(payload)
 
     prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
-    assert "targeted quality-improvement pass" in prompt
     assert "TC-2" in prompt and "TC-3" in prompt
     assert "Do not reproduce the existing suite" in prompt
     request = provider.generate_structured.call_args.kwargs
     assert request["response_model"] is CaseBatch
     assert "only one valid JSON object" in request["system_prompt"]
-    assert "exact same test_cases JSON object" in prompt
-    assert "Valid category values are: positive, negative, boundary" in prompt
-    assert "Do not add markdown" in prompt
+    assert '"test_cases"' in prompt
+    assert "Valid category values" not in prompt
+    assert "Do not add markdown" not in prompt
 
 
 def test_standard_and_regeneration_use_identical_structured_contract() -> None:
@@ -479,8 +679,8 @@ def test_optimization_regeneration_uses_minimal_context_and_valid_batch(
     prompt = request["user_prompt"]
     assert request["response_model"] is CaseBatch
     assert result["generated_test_cases"][0]["id"] == "TC-2"
-    assert "Relevant project context" in prompt
     assert "TC-2" in prompt and "security" in prompt
+    assert "Relevant project context" not in prompt
     assert "FULL_SUITE_SENTINEL" not in prompt
     assert "VERIFICATION_SENTINEL" not in prompt
     assert "HISTORY_SENTINEL" not in prompt
@@ -490,3 +690,163 @@ def test_optimization_regeneration_uses_minimal_context_and_valid_batch(
     assert "existing_test_cases=0" in caplog.text
     assert "requested_regenerated_cases=2" in caplog.text
     assert "generated_cases=1" in caplog.text
+
+
+def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback() -> None:
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case(id="TC-2")]}
+    )
+    payload = {
+        "project_summary": "OMIT_REPOSITORY_SUMMARY",
+        "test_targets": [
+            {
+                "symbol": "create_project",
+                "file": "projects.py",
+                "signature": "create_project(data: ProjectCreate) -> Project",
+                "branches": ["duplicate name"],
+                "edge_cases": ["empty name"],
+            },
+            {
+                "symbol": "list_users",
+                "file": "users.py",
+                "signature": "list_users()",
+            },
+        ],
+        "api_endpoints": [
+            {
+                "method": "POST", "route": "/projects",
+                "handler": "create_project", "file": "projects.py",
+                "request_type": "ProjectCreate", "response_type": "Project",
+            },
+            {
+                "method": "GET", "route": "/users",
+                "handler": "list_users", "file": "users.py",
+            },
+        ],
+        "data_models": [
+            {"name": "ProjectCreate", "file": "models.py", "fields": ["name"]},
+            {"name": "User", "file": "users.py", "fields": ["email"]},
+        ],
+        "analyzed_files": [
+            {
+                "path": "projects.py", "purpose": "project API",
+                "key_symbols": ["create_project"],
+            },
+            {
+                "path": "users.py", "purpose": "OMIT_UNRELATED_FILE",
+                "key_symbols": ["list_users"],
+            },
+        ],
+        "regeneration_plan": {
+            **_plan(),
+            "actions": [{
+                "action": "UPDATE", "test_case_id": "TC-2",
+                "target_symbol": "create_project",
+                "coverage_requirement": "duplicate name",
+            }],
+        },
+        "test_cases_to_improve": [
+            _case(
+                id="TC-2",
+                title="OMIT_FAILED_TEST_BODY",
+                traceability={
+                    "source_files": ["projects.py"],
+                    "symbols": ["create_project"],
+                },
+            )
+        ],
+        "regeneration_verification": {
+            "results": [{
+                "test_case_id": "TC-2",
+                "status": "Failed",
+                "evidence": [{
+                    "file": "projects.py", "symbol": "create_project",
+                    "line": 12, "detail": "duplicate guard",
+                }],
+                "findings": [{
+                    "check": "behavior_semantics", "status": "Failed",
+                    "detail": "Expected conflict was not asserted",
+                    "evidence": [],
+                }],
+            }]
+        },
+    }
+
+    GenerationAgent(client=provider).generate(payload)
+
+    prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
+    for expected in (
+        "Repair each failed or partially verified test",
+        "TC-2", "Failed", "Expected conflict was not asserted",
+        "duplicate guard", "duplicate name", "create_project",
+        "create_project(data: ProjectCreate)", "empty name",
+        "ProjectCreate", "/projects", "projects.py",
+    ):
+        assert expected in prompt
+    for omitted in (
+        "OMIT_REPOSITORY_SUMMARY", "OMIT_FAILED_TEST_BODY",
+        "OMIT_UNRELATED_FILE", "list_users", "/users",
+    ):
+        assert omitted not in prompt
+    assert len(prompt) < 3_000
+
+
+def test_generation_prompt_selects_only_related_grounding() -> None:
+    provider = Mock()
+    provider.generate_structured.return_value = CaseBatch.model_validate(
+        {"test_cases": [_case()]}
+    )
+    payload = {
+        "project_summary": "OMIT_SUMMARY",
+        "architecture": "OMIT_ARCHITECTURE",
+        "test_targets": [{
+            "symbol": "create_project",
+            "file": "projects.py",
+            "signature": "create_project(data: ProjectCreate) -> Project",
+            "behavior": "OMIT_BEHAVIOR",
+            "branches": ["duplicate name"],
+            "edge_cases": ["empty name"],
+            "dependencies": ["OMIT_DEPENDENCY"],
+        }],
+        "api_endpoints": [
+            {
+                "method": "POST", "route": "/projects",
+                "handler": "create_project", "file": "projects.py",
+                "request_type": "ProjectCreate", "response_type": "Project",
+            },
+            {
+                "method": "GET", "route": "/users",
+                "handler": "list_users", "file": "users.py",
+            },
+        ],
+        "business_rules": [
+            {
+                "description": "Project names are unique",
+                "files": ["projects.py"], "symbols": ["create_project"],
+            },
+            {
+                "description": "OMIT_UNRELATED_RULE",
+                "files": ["users.py"], "symbols": ["list_users"],
+            },
+        ],
+        "data_models": [
+            {"name": "ProjectCreate", "file": "models.py", "fields": ["name"]},
+            {"name": "User", "file": "users.py", "fields": ["email"]},
+        ],
+    }
+
+    GenerationAgent(client=provider).generate(payload)
+
+    prompt = provider.generate_structured.call_args.kwargs["user_prompt"]
+    for expected in (
+        "create_project(data: ProjectCreate)",
+        "duplicate name", "empty name", "/projects",
+        "Project names are unique", "ProjectCreate",
+    ):
+        assert expected in prompt
+    for omitted in (
+        "OMIT_SUMMARY", "OMIT_ARCHITECTURE", "OMIT_BEHAVIOR",
+        "OMIT_DEPENDENCY", "/users", "OMIT_UNRELATED_RULE",
+    ):
+        assert omitted not in prompt

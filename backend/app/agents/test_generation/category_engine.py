@@ -11,12 +11,14 @@ class CategoryEngine:
     """Derive the supported category taxonomy from asserted behavior."""
 
     def assign(self, test_cases: List[TestCase]) -> List[TestCase]:
-        return [
-            case.model_copy(update={"category": category})
-            for case, category in zip(
-                test_cases, self.classify(test_cases), strict=True
-            )
-        ]
+        assigned = []
+        for case in test_cases:
+            try:
+                category = Category(getattr(case, "category", None))
+            except (TypeError, ValueError):
+                category = self.classify([case])[0]
+            assigned.append(case.model_copy(update={"category": category}))
+        return assigned
 
     def classify(self, test_cases: List[TestCase]) -> List[Category]:
         categories = []

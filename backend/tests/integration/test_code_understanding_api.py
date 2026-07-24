@@ -366,6 +366,13 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
         "summary": {"verified": 0, "partial": 0, "failed": 0},
         "total_verified": 0,
     }
+    runtime_plan = {
+        "targets": [],
+        "issues": [],
+        "total_tests": 0,
+        "prepared_tests": 0,
+        "unresolved_tests": 0,
+    }
     understanding_result = {
         "project_summary": "Persisted project",
         "architecture": "Layered",
@@ -390,6 +397,7 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
         "test_generation": generation,
         "test_verification": verification,
         "quality_optimization": None,
+        "runtime_execution_plan": runtime_plan,
     }
     app.dependency_overrides[get_code_understanding_service] = lambda: service
 
@@ -401,6 +409,7 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
     assert body["understanding"]["run_id"] == str(understanding_run_id)
     assert body["generation"] == generation
     assert body["verification"] == verification
+    assert body["runtime_preparation"] == runtime_plan
 
 
 def test_latest_artifact_endpoints_return_persisted_results(client) -> None:

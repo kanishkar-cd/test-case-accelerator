@@ -35,19 +35,29 @@ class PriorityEngine:
         updated_cases: List[TestCase] = []
         for case in test_cases:
             title_desc = f"{case.title} {case.description}".lower()
-            if any(keyword in title_desc for keyword in self._risk_keywords):
-                priority, rule = Priority.CRITICAL, "business-risk: critical data/security operation"
-            elif case.category == Category.SECURITY:
-                priority, rule = Priority.CRITICAL, "category: security"
-            elif case.category in {Category.NEGATIVE, Category.EXCEPTION_INTEGRATION}:
-                priority, rule = Priority.HIGH, f"category: {case.category.value}"
-            elif case.category == Category.BOUNDARY:
-                priority, rule = Priority.MEDIUM, "category: boundary"
-            else:
-                priority, rule = Priority.MEDIUM, "category: positive"
-            severity = self._select_enum(title_desc, self._severity_map, case.severity)
-            traceability = {**(case.traceability or {}), "priority_rule": rule}
-            updated_case = case.model_copy(update={"priority": priority, "severity": severity, "traceability": traceability})
+            try:
+                priority = Priority(getattr(case, "priority", None))
+                priority_rule = None
+            except (TypeError, ValueError):
+                priority, priority_rule = self._fallback_priority(
+                    case, title_desc
+                )
+            try:
+                severity = Severity(getattr(case, "severity", None))
+            except (TypeError, ValueError):
+                severity = self._select_enum(
+                    title_desc, self._severity_map, Severity.MINOR
+                )
+            traceability = dict(case.traceability or {})
+            if priority_rule is not None:
+                traceability["priority_rule"] = priority_rule
+            updated_case = case.model_copy(
+                update={
+                    "priority": priority,
+                    "severity": severity,
+                    "traceability": traceability,
+                }
+            )
             logger.debug(
                 "Assigned priority %s and severity %s to test case %s",
                 priority.name,
@@ -56,6 +66,24 @@ class PriorityEngine:
             )
             updated_cases.append(updated_case)
         return updated_cases
+
+    def _fallback_priority(
+        self, case: TestCase, title_desc: str
+    ) -> tuple[Priority, str]:
+        if any(keyword in title_desc for keyword in self._risk_keywords):
+            return (
+                Priority.CRITICAL,
+                "business-risk: critical data/security operation",
+            )
+        if case.category == Category.SECURITY:
+            return Priority.CRITICAL, "category: security"
+        if case.category in {
+            Category.NEGATIVE, Category.EXCEPTION_INTEGRATION
+        }:
+            return Priority.HIGH, f"category: {case.category.value}"
+        if case.category == Category.BOUNDARY:
+            return Priority.MEDIUM, "category: boundary"
+        return Priority.MEDIUM, "category: positive"
 
     @staticmethod
     def _select_enum(text: str, mapping: Dict[object, List[str]], default) -> object:

@@ -10,6 +10,7 @@ from app.database.models.project import ProjectStatus
 from app.database.repositories.dependency_repository import DependencyRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.services.ingestion.storage_service import StorageService
+from app.infrastructure.redis import CacheManager
 
 from .backend_filter import BackendFilter
 from .dependency_graph import DependencyGraph
@@ -33,6 +34,7 @@ class DependencyService:
         graph_builder: DependencyGraph,
         backend_filter: BackendFilter,
         metadata_service: MetadataService,
+        cache_manager: CacheManager | None = None,
     ) -> None:
         self._project_repository = project_repository
         self._dependency_repository = dependency_repository
@@ -42,11 +44,14 @@ class DependencyService:
         self._graph_builder = graph_builder
         self._backend_filter = backend_filter
         self._metadata_service = metadata_service
+        self._cache_manager = cache_manager
 
     def run(self, project_id: uuid.UUID) -> DependencyRun | None:
         project = self._project_repository.get_by_id(project_id)
         if project is None:
             return None
+        if self._cache_manager is not None:
+            self._cache_manager.clear_project(str(project.id))
 
         project_directory = self._storage_service.resolve_project_directory(
             project_id,

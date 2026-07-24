@@ -30,8 +30,11 @@ class PromptBuilder:
             categories: List of category names that the LLM must address.
         """
         payload = stage3_payload
-        if "stage3_context" not in payload:
-            payload = {"stage3_context": stage3_payload}
+        if not any(
+            key in payload
+            for key in ("generation_context", "regeneration_feedback")
+        ):
+            payload = {"generation_context": stage3_payload}
         return self.template.render(payload=payload, categories=categories)
 
     def cache_fingerprint(self) -> str:

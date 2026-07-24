@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.agents.code_understanding.agent import (
     CodeUnderstandingResult,
+    CodeUnderstandingWithRuntimePreparationResult,
     CodeUnderstandingWithOptimizationResult,
     CodeUnderstandingWithTestsResult,
     CodeUnderstandingWithVerificationResult,
@@ -16,6 +17,7 @@ from app.schemas.test_case import TestCase, TestGenerationResult
 from app.schemas.test_verification import TestVerificationResult
 from app.schemas.dependency import DependencyRunDetail
 from app.schemas.test_quality import QualityLoopResult
+from app.schemas.runtime_preparation import RuntimeExecutionPlan
 
 
 class CodeUnderstandingRequest(BaseModel):
@@ -26,13 +28,18 @@ class CodeUnderstandingResponse(BaseModel):
     run_id: uuid.UUID
     status: CodeUnderstandingStatus
     result: (
-        CodeUnderstandingWithOptimizationResult
+        CodeUnderstandingWithRuntimePreparationResult
+        | CodeUnderstandingWithOptimizationResult
         | CodeUnderstandingWithQualityResult
         | CodeUnderstandingWithVerificationResult
         | CodeUnderstandingWithTestsResult
         | CodeUnderstandingResult
         | None
     ) = None
+    failed_stage: str | None = None
+    failure_reason: str | None = None
+    retry_count: int = 0
+    last_successful_stage: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -69,3 +76,9 @@ class PipelineStateResponse(BaseModel):
     generation: TestGenerationResponse | None = None
     verification: TestVerificationResponse | None = None
     quality: QualityLoopResult | None = None
+    runtime_preparation: RuntimeExecutionPlan | None = None
+    failed_stage: str | None = None
+    failure_reason: str | None = None
+    retry_count: int = 0
+    last_successful_stage: str | None = None
+    resumed_stage: str | None = None

@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
@@ -30,25 +31,6 @@ TEST_GENERATION_SYSTEM_PROMPT = (
     "include additional properties."
 )
 TEST_GENERATION_RESPONSE_MODEL = TestCaseBatch
-STAGE3_CONTEXT_FIELDS = frozenset(
-    {
-        "project_summary",
-        "architecture",
-        "components",
-        "entrypoints",
-        "api_endpoints",
-        "data_models",
-        "business_rules",
-        "execution_flows",
-        "external_dependencies",
-        "test_targets",
-        "ambiguities",
-        "analyzed_files",
-    }
-)
-REGENERATION_CONTEXT_FIELDS = frozenset(
-    {"project_summary", "business_rules", "api_endpoints", "execution_flows"}
-)
 
 
 class TestGenerationError(RuntimeError):
@@ -185,13 +167,23 @@ class TestGenerationAgent:
         generated_cases: list[TestCase] = []
         total_generated = 0
         generation_reason: str | None = None
-        for index, batch in enumerate(batches, start=1):
+
+        def generate_batch(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+            index, batch = item
             logger.info(
                 "Test generation batch=%d/%d targets=%d estimated_cases=%d",
                 index, len(batches), len(batch.get("test_targets", [])),
                 self._estimated_case_count(batch.get("test_targets", [])),
             )
-            result = self._generate_scope_with_split(batch, categories)
+            return self._generate_scope_with_split(batch, categories)
+
+        indexed_batches = list(enumerate(batches, start=1))
+        with ThreadPoolExecutor(max_workers=min(len(batches), 8)) as executor:
+            batch_results = executor.map(generate_batch, indexed_batches)
+
+        for (index, _), result in zip(
+            indexed_batches, batch_results, strict=True
+        ):
             generation_reason = generation_reason or result.get("generation_reason")
             total_generated += result["total_generated"]
             for item in result["generated_test_cases"]:
@@ -360,36 +352,28 @@ class TestGenerationAgent:
             "exception": "exception/integration",
         }
         requested = [legacy_categories.get(item, item) for item in requested]
-        context_fields = (
-            REGENERATION_CONTEXT_FIELDS
-            if is_regeneration
-            else STAGE3_CONTEXT_FIELDS
-        )
-        prompt_payload = {
-            "stage3_context": {
-                key: value
-                for key, value in stage3_payload.items()
-                if key in context_fields
-            }
-        }
-        if is_regeneration:
-            prompt_payload["regeneration_plan"] = stage3_payload[
-                "regeneration_plan"
-            ]
-            prompt_payload["existing_test_case_count"] = stage3_payload.get(
-                "existing_test_case_count", 0
-            )
-            prompt_payload["requested_regenerated_count"] = stage3_payload.get(
-                "requested_regenerated_count",
-                len(prompt_payload["regeneration_plan"].get("actions", [])),
-            )
         lifecycle_behaviors = (
             []
             if is_regeneration
             else self._lifecycle_detector.detect(stage3_payload)
         )
-        if lifecycle_behaviors:
-            prompt_payload["detected_lifecycle_behaviors"] = lifecycle_behaviors
+        prompt_payload = (
+            {"regeneration_feedback": self._regeneration_context(stage3_payload)}
+            if is_regeneration
+            else {
+                "generation_context": self._generation_context(
+                    stage3_payload, lifecycle_behaviors
+                )
+            }
+        )
+        if is_regeneration:
+            prompt_payload["existing_test_case_count"] = stage3_payload.get(
+                "existing_test_case_count", 0
+            )
+            prompt_payload["requested_regenerated_count"] = stage3_payload.get(
+                "requested_regenerated_count",
+                len(stage3_payload["regeneration_plan"].get("actions", [])),
+            )
         prompt = self._prompt_builder.build_prompt(prompt_payload, requested)
         estimated_cases = (
             prompt_payload.get("requested_regenerated_count", 0)
@@ -493,6 +477,184 @@ class TestGenerationAgent:
             "uncovered_requirements": remaining,
         }
 
+    @staticmethod
+    def _generation_context(
+        stage3: dict[str, Any],
+        lifecycle_behaviors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Select only source-grounding facts related to the current targets."""
+        targets = stage3.get("test_targets", [])
+        target_symbols = {
+            item.get("symbol") for item in targets if item.get("symbol")
+        }
+        target_files = {item.get("file") for item in targets if item.get("file")}
+        compact_targets = [
+            {
+                key: target[key]
+                for key in (
+                    "symbol", "file", "signature", "branches", "edge_cases"
+                )
+                if target.get(key) not in (None, [], "")
+            }
+            for target in targets
+        ]
+        target_keys = {
+            (target.get("symbol"), target.get("file")) for target in compact_targets
+        }
+        for behavior in lifecycle_behaviors or []:
+            key = (behavior.get("symbol"), behavior.get("file"))
+            branch = ": ".join(
+                part for part in (
+                    behavior.get("type"), behavior.get("evidence")
+                ) if part
+            )
+            existing = next(
+                (
+                    target for target in compact_targets
+                    if (target.get("symbol"), target.get("file")) == key
+                ),
+                None,
+            )
+            if existing is not None:
+                existing.setdefault("branches", []).append(branch)
+            elif key not in target_keys:
+                compact_targets.append({
+                    key: value for key, value in {
+                        "symbol": behavior.get("symbol"),
+                        "file": behavior.get("file"),
+                        "branches": [branch] if branch else [],
+                    }.items() if value not in (None, [], "")
+                })
+                target_keys.add(key)
+        endpoints = [
+            endpoint
+            for endpoint in stage3.get("api_endpoints", [])
+            if endpoint.get("handler") in target_symbols
+            or endpoint.get("file") in target_files
+        ]
+        rules = [
+            rule
+            for rule in stage3.get("business_rules", [])
+            if target_symbols.intersection(rule.get("symbols", []))
+            or target_files.intersection(rule.get("files", []))
+        ]
+        endpoint_models = {
+            name
+            for endpoint in endpoints
+            for name in (
+                endpoint.get("request_type"), endpoint.get("response_type")
+            )
+            if name
+        }
+        models = [
+            model
+            for model in stage3.get("data_models", [])
+            if model.get("name") in endpoint_models
+            or model.get("file") in target_files
+        ]
+        return {
+            "targets": compact_targets,
+            "api_endpoints": endpoints,
+            "business_rules": rules,
+            "data_models": models,
+        }
+
+    @staticmethod
+    def _regeneration_context(payload: dict[str, Any]) -> dict[str, Any]:
+        """Build minimal target grounding and Stage 5 repair feedback."""
+        plan = payload.get("regeneration_plan", {})
+        actions = [
+            action for action in plan.get("actions", [])
+            if action.get("action") != "REMOVE"
+        ]
+        cases_by_id = {
+            case.get("id"): case
+            for case in payload.get("test_cases_to_improve", [])
+            if case.get("id")
+        }
+        verification = payload.get("regeneration_verification", {})
+        verification_by_id = {
+            result.get("test_case_id"): result
+            for result in verification.get("results", [])
+            if result.get("test_case_id")
+        }
+
+        target_symbols: list[str] = []
+        target_files: set[str] = set()
+        feedback = []
+        for action in actions:
+            case_id = action.get("test_case_id")
+            case = cases_by_id.get(case_id, {})
+            trace = case.get("traceability") or {}
+            result = verification_by_id.get(case_id, {})
+            evidence = result.get("evidence", [])
+            symbol = (
+                action.get("target_symbol")
+                or trace.get("symbol")
+                or next(iter(trace.get("symbols", [])), None)
+                or next(
+                    (
+                        item.get("symbol") for item in evidence
+                        if item.get("symbol")
+                    ),
+                    None,
+                )
+            )
+            if symbol and symbol not in target_symbols:
+                target_symbols.append(symbol)
+            target_files.update(
+                item for item in (
+                    trace.get("file"),
+                    *trace.get("source_files", []),
+                    *(item.get("file") for item in evidence),
+                )
+                if item
+            )
+            failure_reasons = [
+                finding.get("detail")
+                for finding in result.get("findings", [])
+                if finding.get("status") != "Verified" and finding.get("detail")
+            ]
+            missing_coverage = action.get("coverage_requirement")
+            if missing_coverage is None and action.get("action") == "ADD":
+                missing_coverage = action.get("category")
+            feedback.append({
+                key: value for key, value in {
+                    "failed_test_id": case_id,
+                    "verification_status": result.get("status"),
+                    "failure_reason": failure_reasons,
+                    "verification_evidence": evidence,
+                    "missing_coverage": missing_coverage,
+                    "target_symbol": symbol,
+                }.items() if value not in (None, [], "")
+            })
+
+        targets = [
+            target for target in payload.get("test_targets", [])
+            if target.get("symbol") in target_symbols
+            or target.get("file") in target_files
+        ]
+        selected = TestGenerationAgent._generation_context(
+            {**payload, "test_targets": targets}
+        )
+        grounding = {
+            "targets": selected["targets"],
+            "data_models": selected["data_models"],
+            "api_endpoints": selected["api_endpoints"],
+            "analyzed_files": [
+                {"path": item["path"]}
+                for item in payload.get("analyzed_files", [])
+                if item.get("path") in {
+                    target.get("file") for target in targets
+                }
+                or set(item.get("key_symbols", [])).intersection(target_symbols)
+            ],
+        }
+        return {
+            "grounding": grounding,
+            "feedback": feedback,
+        }
+
     def _tag_completion_requirements(
         self, cases: list[TestCase], gaps: list[dict[str, str]]
     ) -> list[TestCase]:
@@ -546,8 +708,142 @@ class TestGenerationAgent:
         generated = self._filter_unsupported_http_tests(generated, stage3_payload)
         categorized = self._category_engine.assign(generated)
         prioritized = self._priority_engine.assign(categorized)
-        unique = self._deduplicator.deduplicate(prioritized)
-        return self._traceability_mapper.map(unique, stage3_payload)
+        traced = self._traceability_mapper.map(prioritized, stage3_payload)
+        supported = self._filter_unsupported_expectations(
+            traced, stage3_payload
+        )
+        canonical = self._canonicalize_scenarios(supported, stage3_payload)
+        return self._deduplicator.deduplicate(canonical)
+
+    @staticmethod
+    def _filter_unsupported_expectations(
+        cases: list[TestCase], stage3_payload: dict[str, Any]
+    ) -> list[TestCase]:
+        endpoints = stage3_payload.get("api_endpoints", [])
+        implementation_text = json.dumps(
+            {
+                "targets": stage3_payload.get("test_targets", []),
+                "rules": stage3_payload.get("business_rules", []),
+                "endpoints": endpoints,
+            },
+            default=str,
+        ).casefold()
+        result: list[TestCase] = []
+        for case in cases:
+            trace = case.traceability or {}
+            route = trace.get("route")
+            method = str(trace.get("method") or "").casefold()
+            endpoint = next(
+                (
+                    item for item in endpoints
+                    if item.get("route") == route
+                    and (
+                        not method
+                        or str(item.get("method") or "").casefold() == method
+                    )
+                ),
+                None,
+            )
+            claim = " ".join(
+                [case.title, case.description, *case.steps, *case.expected_results]
+            )
+            status = re.search(
+                r"\b(?:HTTP|status(?:\s+code)?)\s*[:=]?\s*([1-5]\d{2})\b",
+                claim,
+                re.I,
+            )
+            if status and endpoint:
+                supported = {
+                    *endpoint.get("success_status_codes", []),
+                    *endpoint.get("error_status_codes", []),
+                }
+                if not endpoint.get("success_status_codes"):
+                    supported.add(200)
+                if int(status.group(1)) not in supported:
+                    logger.warning(
+                        "Discarding test id=%s with unsupported HTTP status=%s",
+                        case.id, status.group(1),
+                    )
+                    continue
+            if status and route and endpoint is None:
+                logger.warning(
+                    "Discarding test id=%s with unresolved endpoint=%s",
+                    case.id, route,
+                )
+                continue
+            if re.search(
+                r"\b(?:authentication|required login|authorization|"
+                r"unauthenticated|unauthorized|forbidden)\b",
+                claim,
+                re.I,
+            ) and not re.search(
+                r"\b(?:auth|login|token|credential|permission|security)\w*\b",
+                implementation_text,
+                re.I,
+            ):
+                logger.warning(
+                    "Discarding unsupported authentication test id=%s",
+                    case.id,
+                )
+                continue
+            result.append(case)
+        return result
+
+    @staticmethod
+    def _canonicalize_scenarios(
+        cases: list[TestCase], stage3_payload: dict[str, Any]
+    ) -> list[TestCase]:
+        """Keep one metadata-consistent variant for each scenario."""
+        endpoints = stage3_payload.get("api_endpoints", [])
+
+        def preference(case: TestCase) -> tuple[int, int, int]:
+            trace = case.traceability or {}
+            endpoint = next(
+                (
+                    item for item in endpoints
+                    if item.get("route") == trace.get("route")
+                    and (
+                        not trace.get("method")
+                        or str(item.get("method") or "").casefold()
+                        == str(trace.get("method")).casefold()
+                    )
+                ),
+                {},
+            )
+            expected = Deduplicator._canonical_expected(
+                " ".join(case.expected_results)
+            )
+            status = re.search(
+                r"\b(?:HTTP|status(?:\s+code)?)\s*[:=]?\s*([1-5]\d{2})\b",
+                " ".join(case.expected_results),
+                re.I,
+            )
+            primary_statuses = (
+                endpoint.get("error_status_codes", [])
+                if Deduplicator._polarity(case) == "negative"
+                else endpoint.get("success_status_codes", []) or [200]
+            )
+            status_rank = (
+                2
+                if status and int(status.group(1)) in primary_statuses[:1]
+                else int(status is None or int(status.group(1)) in primary_statuses)
+            )
+            return (
+                status_rank,
+                int(expected not in {"", "success", "failure"}),
+                len(case.expected_results),
+            )
+
+        selected: dict[tuple[str, str, str], TestCase] = {}
+        order: list[tuple[str, str, str]] = []
+        for case in cases:
+            key = Deduplicator._scenario_key(case)
+            if key not in selected:
+                selected[key] = case
+                order.append(key)
+            elif preference(case) > preference(selected[key]):
+                selected[key] = case
+        return [selected[key] for key in order]
 
     @staticmethod
     def _filter_unsupported_http_tests(

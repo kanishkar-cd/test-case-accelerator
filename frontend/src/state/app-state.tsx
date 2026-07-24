@@ -27,6 +27,8 @@ export interface PipelineJob {
   status: JobStatus
   estimatedTime: string
   iteration: number
+  retryAttempt?: number
+  resumedStage?: string
   timeline: JobActivity[]
   error?: string
 }
@@ -103,7 +105,7 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
       status = 'failed'
       progress = 45
       stage = 'Analysis stopped'
-      error = 'Code understanding analysis failed'
+      error = state.failure_reason ?? state.understanding.failure_reason ?? 'Code understanding analysis failed'
     } else if (isDone) {
       progress = 54
       stage = 'Designing test scenarios'
@@ -176,7 +178,9 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     estimatedTime: status === 'complete' ? 'Complete' : 'About 1–3 min',
     iteration,
     timeline,
-    error
+    error,
+    retryAttempt: state.retry_count,
+    resumedStage: state.resumed_stage ?? state.failed_stage ?? undefined,
   }
 }
 
@@ -396,7 +400,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
-        const response = await api.resume(projectId)
+        const runId = currentArtifacts.understanding?.run_id
+        if (!runId) throw new Error('Failed pipeline run is unavailable')
+        await api.retryPipeline(runId)
         const state = await api.pipelineState(projectId)
         
         const finalArtifacts: Artifacts = {
@@ -428,7 +434,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             progress: 100,
             status: 'complete',
             estimatedTime: 'Complete',
-            iteration: state.quality.iterations
+          iteration: state.quality.iterations
+            , retryAttempt: state.retry_count,
+            resumedStage: state.resumed_stage ?? undefined
           })
           record('Analysis completed', `${project.name} reached a quality score of ${state.quality.final_score}%`)
         } else {
@@ -481,7 +489,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      if (state.quality?.processing_status === 'in_progress' || state.quality?.processing_status === 'partial_success') {
+      if (
+        state.understanding?.status === 'running'
+        || state.quality?.processing_status === 'in_progress'
+        || state.quality?.processing_status === 'partial_success'
+      ) {
         timer = window.setTimeout(poll, 3000)
       }
     }).catch(() => {

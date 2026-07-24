@@ -3,6 +3,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from app.database.models.runtime_validation import RuntimeValidationStatus
+from app.schemas.runtime_preparation import (
+    RuntimeExecutionPlan,
+    RuntimeExecutionTarget,
+    RuntimePreparationIssue,
+)
 from app.schemas.test_case import TestCase as Case
 from app.services.runtime.execution_manager import ExecutionManager
 from app.services.runtime.pytest_runner import PytestRunResult, PytestRunner
@@ -42,6 +47,31 @@ def test_file_builder_compiles_http_and_marks_missing_runtime_data(tmp_path) -> 
     assert result.executable[0].url == "http://127.0.0.1:9999/health"
     assert result.not_executable[0]["runtime_status"] == "NotExecutable"
     assert "route" in result.not_executable[0]["assertion_failure"]
+
+
+def test_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
+    target = RuntimeExecutionTarget(
+        test_case_id="TC-PLAN",
+        route="/projects/{project_id}",
+        http_method="PATCH",
+        expected_http_status=200,
+        path_parameters={"project_id": 7},
+        query_parameters={"notify": True},
+        request_payload={"name": "Updated"},
+        expected_response={"id": 7, "name": "Updated"},
+        executable=True,
+    )
+
+    result = TestFileBuilder().build(
+        [target], workspace=tmp_path, base_url="http://example"
+    )
+
+    assert len(result.executable) == 1
+    assert result.executable[0].case_id == "TC-PLAN"
+    assert result.executable[0].url == (
+        "http://example/projects/7?notify=True"
+    )
+    assert result.not_executable == []
 
 
 def test_pytest_runner_captures_machine_readable_result(tmp_path) -> None:
@@ -155,6 +185,115 @@ def test_runtime_validation_service_loads_stage_six_and_persists_results(tmp_pat
     execution.execute.assert_called_once()
 
 
+def test_runtime_validation_uses_plan_and_reports_preparation_issues(
+    tmp_path,
+) -> None:
+    project_id, source_run_id = uuid.uuid4(), uuid.uuid4()
+    project = Mock(id=project_id, storage_path=str(tmp_path / "project"))
+    issue = RuntimePreparationIssue(
+        test_case_id="TC-SKIP",
+        code="request_payload_unresolved",
+        message="No supported request payload was found",
+    )
+    plan = RuntimeExecutionPlan(
+        targets=[
+            RuntimeExecutionTarget(
+                test_case_id="TC-RUN",
+                route="/health",
+                http_method="GET",
+                expected_http_status=200,
+                executable=True,
+            ),
+            RuntimeExecutionTarget(
+                test_case_id="TC-SKIP",
+                route="/projects",
+                http_method="POST",
+                expected_http_status=201,
+                executable=False,
+                issues=[issue],
+            ),
+        ],
+        issues=[issue],
+        total_tests=2,
+        prepared_tests=1,
+        unresolved_tests=1,
+    )
+    source_run = Mock(
+        id=source_run_id,
+        project_id=project_id,
+        status="completed",
+        result={
+            "runtime_execution_plan": plan.model_dump(mode="json"),
+            # Deliberately unusable: the plan must be the only source.
+            "quality_optimization": {"optimized_test_suite": []},
+        },
+    )
+    projects, code_runs, runtime_runs, storage, execution = (
+        Mock(), Mock(), Mock(), Mock(), Mock()
+    )
+    projects.get_by_id.return_value = project
+    code_runs.get_by_id.return_value = source_run
+    run = Mock(id=uuid.uuid4(), status=RuntimeValidationStatus.PENDING)
+    runtime_runs.create_run.return_value = run
+    storage.resolve_project_directory.return_value = tmp_path / "project"
+    execution.execute.return_value = Mock(
+        results=[],
+        summary={
+            "passed": 0, "failed": 0, "skipped": 0,
+            "not_executable": 1, "total": 1, "pass_rate": 0,
+        },
+        duration_ms=1,
+    )
+    service = RuntimeValidationService(
+        projects, code_runs, runtime_runs, storage, execution
+    )
+
+    service.run(
+        project_id=project_id,
+        code_understanding_run_id=source_run_id,
+        base_url="http://example",
+        test_case_ids=None,
+        timeout_seconds=30,
+    )
+
+    arguments = execution.execute.call_args.kwargs
+    assert [item.test_case_id for item in arguments["test_cases"]] == [
+        "TC-RUN"
+    ]
+    assert arguments["preparation_failures"][0]["test_case_id"] == "TC-SKIP"
+    assert arguments["preparation_failures"][0]["expected_result"][
+        "source"
+    ] == "Runtime Preparation"
+    assert "payload" in arguments["preparation_failures"][0][
+        "assertion_failure"
+    ]
+
+
+def test_runtime_plan_filters_mixed_targets_by_requested_ids(tmp_path) -> None:
+    issue = RuntimePreparationIssue(
+        test_case_id="TC-SKIP", code="route_unresolved",
+        message="No route",
+    )
+    plan = RuntimeExecutionPlan(
+        targets=[
+            RuntimeExecutionTarget(
+                test_case_id="TC-RUN", route="/health", http_method="GET",
+                expected_http_status=200, executable=True,
+            ),
+            RuntimeExecutionTarget(
+                test_case_id="TC-SKIP", executable=False, issues=[issue],
+            ),
+        ],
+        issues=[issue], total_tests=2, prepared_tests=1,
+        unresolved_tests=1,
+    )
+
+    executable, failures = RuntimeValidationService._from_runtime_plan(plan)
+
+    assert [target.test_case_id for target in executable] == ["TC-RUN"]
+    assert [failure["test_case_id"] for failure in failures] == ["TC-SKIP"]
+
+
 def test_report_generator_counts_all_runtime_outcomes() -> None:
     summary = ReportGenerator.summary([
         {"runtime_status": "Passed"},
@@ -166,3 +305,31 @@ def test_report_generator_counts_all_runtime_outcomes() -> None:
         "passed": 1, "failed": 1, "skipped": 1, "not_executable": 1,
         "total": 4, "pass_rate": 25.0,
     }
+
+
+def test_runtime_validation_retry_reuses_previous_execution_inputs() -> None:
+    source = Mock(
+        id=uuid.uuid4(), project_id=uuid.uuid4(), status="failed",
+        failed_stage="runtime_validation", result={"runtime_execution_plan": {}},
+    )
+    previous = Mock(status="failed", base_url="http://example")
+    code_runs = Mock()
+    code_runs.get_by_id.return_value = source
+    runtime_runs = Mock()
+    runtime_runs.get_latest_by_source_run_id.return_value = previous
+    service = RuntimeValidationService(
+        Mock(), code_runs, runtime_runs, Mock(), Mock()
+    )
+    retried = Mock()
+    service.run = Mock(return_value=retried)
+
+    assert service.retry_pipeline(source.id, timeout_seconds=45) is retried
+    code_runs.prepare_retry.assert_called_once_with(source)
+    service.run.assert_called_once_with(
+        project_id=source.project_id,
+        code_understanding_run_id=source.id,
+        base_url="http://example",
+        test_case_ids=None,
+        timeout_seconds=45,
+    )
+    code_runs.complete.assert_called_once_with(source, source.result)

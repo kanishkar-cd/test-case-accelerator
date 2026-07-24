@@ -47,6 +47,20 @@ def test_cache_manager_falls_back_when_redis_is_unavailable() -> None:
     assert cache.get("testforge:project:1") is None
 
 
+def test_project_invalidation_scans_pipeline_artifact_prefixes() -> None:
+    client = MagicMock()
+    client.scan_iter.return_value = []
+    cache = CacheManager(client)
+
+    assert cache.clear_project("project-1") == 0
+
+    patterns = [item.kwargs["match"] for item in client.scan_iter.call_args_list]
+    assert "code-provider:project-1:*" in patterns
+    assert "code-enriched:project-1:*" in patterns
+    assert "runtime-preparation:project-1:*" in patterns
+    assert "quality-checkpoint:project-1:*" in patterns
+
+
 def test_key_builder_standardizes_pipeline_keys() -> None:
     assert CacheKeyBuilder.project("p1") == "testforge:project:p1"
     assert CacheKeyBuilder.code_understanding("r1") == "testforge:code-understanding:r1"

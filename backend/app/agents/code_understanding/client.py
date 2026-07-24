@@ -156,8 +156,17 @@ class ProviderTokenBudgetError(StructuredOutputClientError):
 class AllProvidersExhaustedError(StructuredOutputClientError):
     """Raised after every configured structured-output provider has failed."""
 
-    def __init__(self, reason: str, *, last_error: Exception) -> None:
-        super().__init__(reason)
+    def __init__(
+        self, reason: str, *, last_error: Exception,
+        attempts: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.attempts = attempts or []
+        summary = "; ".join(
+            f"{item['provider']} attempt {item['attempt']}: "
+            f"{item['error_type']} ({item['message']})"
+            for item in self.attempts
+        )
+        super().__init__(f"{reason}: {summary}" if summary else reason)
         self.reason = reason
         self.last_error = last_error
 
@@ -244,7 +253,9 @@ class GroqStructuredOutputClient:
             separators=(",", ":"),
         )
         provider = self._provider_name()
-        prompt_tokens = self._estimate_tokens(system_prompt, user_prompt, schema)
+        prompt_tokens = self._estimate_tokens(system_prompt, user_prompt, "")
+        schema_tokens = self._estimate_tokens("", "", schema)
+        total_prompt_tokens = prompt_tokens + schema_tokens
         reasoning_model = "gpt-oss" in self._model.casefold()
         raw_output_tokens = max_completion_tokens or (
             max(1, self._max_completion_tokens // 4)
@@ -260,7 +271,7 @@ class GroqStructuredOutputClient:
             self._model_max_output_tokens or self._max_completion_tokens,
         )
         available_tokens = (
-            self._tokens_per_minute - prompt_tokens - self._token_reserve
+            self._tokens_per_minute - total_prompt_tokens - self._token_reserve
             if self._tokens_per_minute is not None
             else requested_tokens
         )
@@ -270,13 +281,65 @@ class GroqStructuredOutputClient:
                 "Structured-output preflight rejected provider=%s model=%s "
                 "estimated_prompt_tokens=%d requested_completion_tokens=%d "
                 "tokens_per_minute=%s available_completion_tokens=%d",
-                provider, self._model, prompt_tokens, requested_tokens,
+                provider, self._model, total_prompt_tokens, requested_tokens,
                 self._tokens_per_minute, effective_tokens,
             )
             raise ProviderTokenBudgetError(
                 f"{provider} token budget cannot fit this structured request"
             )
-        estimated_total_tokens = prompt_tokens + effective_tokens
+        is_stage3 = (
+            context is not None
+            and getattr(context, "dependency_run_id", None) is not None
+        )
+        if is_stage3:
+            estimated_completion_tokens = (
+                self._estimate_expected_completion_tokens(
+                    response_model=response_model,
+                    context=context,
+                    schema_tokens=schema_tokens,
+                    prompt_tokens=prompt_tokens,
+                )
+            )
+            remaining_completion_budget = (
+                effective_tokens - estimated_completion_tokens
+            )
+            logger.info(
+                "Stage 3 output budget estimated_completion_tokens=%d "
+                "prompt_tokens=%d schema_tokens=%d "
+                "remaining_completion_budget=%d "
+                "provider_completion_limit=%d",
+                estimated_completion_tokens,
+                prompt_tokens,
+                schema_tokens,
+                remaining_completion_budget,
+                effective_tokens,
+            )
+            if estimated_completion_tokens > effective_tokens:
+                logger.error(
+                    "Stage 3 output budget exceeded "
+                    "estimated_completion_tokens=%d "
+                    "provider_completion_limit=%d",
+                    estimated_completion_tokens,
+                    effective_tokens,
+                )
+                raise ProviderTokenBudgetError(
+                    "Stage 3 estimated completion requires "
+                    f"{estimated_completion_tokens} tokens but only "
+                    f"{effective_tokens} completion tokens are available; "
+                    "reduce Stage 3 output scope or increase the configured "
+                    "provider completion budget"
+                )
+            if estimated_completion_tokens > effective_tokens * 0.8:
+                logger.warning(
+                    "Stage 3 estimated completion exceeds 80%% of the "
+                    "provider limit estimated_completion_tokens=%d "
+                    "provider_completion_limit=%d utilization=%.2f",
+                    estimated_completion_tokens,
+                    effective_tokens,
+                    estimated_completion_tokens / effective_tokens,
+                )
+
+        estimated_total_tokens = total_prompt_tokens + effective_tokens
         reservation = (
             self._rolling_token_budget.reserve(estimated_total_tokens)
             if self._rolling_token_budget is not None
@@ -305,7 +368,7 @@ class GroqStructuredOutputClient:
             self._model,
             len(system_prompt) + len(user_prompt),
             len(schema),
-            prompt_tokens, raw_output_tokens,
+            total_prompt_tokens, raw_output_tokens,
             self._reasoning_usage_profile.average,
             requested_tokens, effective_tokens,
             self._tokens_per_minute,
@@ -332,24 +395,26 @@ class GroqStructuredOutputClient:
                 content_len = len(content)
                 per_file_chars[path] = content_len
                 
-                # Metadata calculation (exclude content field)
+                # Serialize each file once, then derive metadata from that dump.
                 if hasattr(f, "model_dump"):
                     f_dict = f.model_dump(mode="json")
                 elif hasattr(f, "__dict__"):
                     f_dict = dict(f.__dict__)
                 else:
                     f_dict = {}
-                f_dict.pop("content", None)
-                meta_str = json.dumps(f_dict, ensure_ascii=False, separators=(",", ":"))
+                f_ser_str = json.dumps(
+                    f_dict, ensure_ascii=False, separators=(",", ":")
+                )
+                metadata = dict(f_dict)
+                metadata.pop("content", None)
+                meta_str = json.dumps(
+                    metadata, ensure_ascii=False, separators=(",", ":")
+                )
                 meta_size = len(meta_str)
                 per_file_metadata[path] = meta_size
                 total_metadata_size += meta_size
                 
                 # Serialized size of the file context
-                if hasattr(f, "model_dump"):
-                    f_ser_str = json.dumps(f.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
-                else:
-                    f_ser_str = json.dumps(f_dict, ensure_ascii=False, separators=(",", ":"))
                 f_ser_size = len(f_ser_str)
                 
                 file_contribs.append({
@@ -396,6 +461,7 @@ class GroqStructuredOutputClient:
             logger.info("Output schema size: %d", len(schema))
             logger.info("Final wire size: %d", wire_request_size)
             logger.info("Estimated prompt tokens: %d", prompt_tokens)
+            logger.info("Estimated schema tokens: %d", schema_tokens)
             logger.info("Active prompt limits: Per-file limit = %d, Total source limit = %d", max_file_characters, max_total_characters)
             
             logger.info("10 largest files contributing to the prompt:")
@@ -414,7 +480,8 @@ class GroqStructuredOutputClient:
                 f"Repository context: {repo_context_size}\n"
                 f"Schema: {len(schema)}\n"
                 f"Wire size: {wire_request_size}\n"
-                f"Estimated tokens: {prompt_tokens}\n"
+                f"Estimated prompt tokens: {prompt_tokens}\n"
+                f"Estimated schema tokens: {schema_tokens}\n"
                 "================================="
             )
             print(summary)
@@ -539,6 +606,25 @@ class GroqStructuredOutputClient:
         return max(1, (len(system_prompt) + len(user_prompt) + len(schema) + 3) // 4)
 
     @staticmethod
+    def _estimate_expected_completion_tokens(
+        *,
+        response_model: type[BaseModel],
+        context: object,
+        schema_tokens: int,
+        prompt_tokens: int,
+    ) -> int:
+        """Conservatively estimate lean Stage 3 JSON completion size."""
+        files = getattr(context, "files", ()) or ()
+        structural_tokens = len(files) * 48
+        model_fields = len(getattr(response_model, "model_fields", {}))
+        field_tokens = model_fields * 24
+        reasoning_tokens = max(256, prompt_tokens // 5)
+        return max(
+            512,
+            schema_tokens + structural_tokens + field_tokens + reasoning_tokens,
+        )
+
+    @staticmethod
     def _raw_error_response(error: BadRequestError) -> object:
         body = getattr(error, "body", None)
         if body is not None:
@@ -561,10 +647,7 @@ def is_transient_provider_error(error: Exception) -> bool:
 def is_rate_limit_error(error: Exception) -> bool:
     if isinstance(error, RateLimitError):
         return True
-    if isinstance(error, APIStatusError) and error.status_code in {413, 429}:
-        return True
-    body = getattr(error, "body", None)
-    return "rate_limit" in str(body).casefold() or "tokens_per_minute" in str(body).casefold()
+    return isinstance(error, APIStatusError) and error.status_code == 429
 
 
 class ResilientStructuredOutputClient:
@@ -582,6 +665,8 @@ class ResilientStructuredOutputClient:
         max_retry_delay: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
         cooldown_registry: ProviderCooldownRegistry | None = None,
+        failover_threshold_seconds: float = 30.0,
+        enable_failover: bool = True,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -597,6 +682,8 @@ class ResilientStructuredOutputClient:
         self._max_retry_delay = max_retry_delay
         self._sleep = sleep
         self._cooldowns = cooldown_registry or _PROVIDER_COOLDOWNS
+        self._failover_threshold_seconds = failover_threshold_seconds
+        self._enable_failover = enable_failover
 
     def generate_structured(
         self,
@@ -618,44 +705,49 @@ class ResilientStructuredOutputClient:
             "max_file_characters": max_file_characters,
             "max_total_characters": max_total_characters,
         }
-        try:
-            return self._attempt_provider(
-                self._primary, self._primary_name, request, self._max_attempts
-            )
-        except Exception as error:
-            if self._fallback is None:
-                reason = (
-                    "all_providers_rate_limited"
-                    if is_rate_limit_error(error)
-                    else "all_providers_unavailable"
+        records: list[dict[str, object]] = []
+        providers = [(self._primary_name, self._primary)]
+        if (
+            self._enable_failover
+            and self._fallback is not None
+            and self._fallback is not self._primary
+        ):
+            providers.append((self._fallback_name, self._fallback))
+        last_error: Exception | None = None
+        for index, (provider_name, provider) in enumerate(providers):
+            try:
+                result = self._attempt_provider(
+                    provider, provider_name, request, self._max_attempts, records
                 )
-                raise AllProvidersExhaustedError(
-                    reason, last_error=error
-                ) from error
-            logger.warning(
-                "Switching structured-output provider from %s to %s after %s",
-                self._primary_name,
-                self._fallback_name,
-                type(error).__name__,
-            )
-        try:
-            return self._attempt_provider(
-                self._fallback, self._fallback_name, request, self._max_attempts
-            )
-        except Exception as error:
-            reason = (
-                "all_providers_rate_limited"
-                if is_rate_limit_error(error)
-                else "all_providers_unavailable"
-            )
-            logger.error(
-                "All structured-output providers exhausted reason=%s "
-                "last_provider=%s error=%s",
-                reason, self._fallback_name, type(error).__name__,
-            )
-            raise AllProvidersExhaustedError(
-                reason, last_error=error
-            ) from error
+                logger.info(
+                    "structured_output_complete final_provider=%s "
+                    "total_provider_attempts=%d",
+                    provider_name, len(records),
+                )
+                return result
+            except Exception as error:
+                last_error = error
+                if index + 1 < len(providers):
+                    logger.warning(
+                        "provider_failover from_provider=%s to_provider=%s "
+                        "reason=%s total_provider_attempts=%d",
+                        provider_name, providers[index + 1][0],
+                        type(error).__name__, len(records),
+                    )
+        assert last_error is not None
+        reason = (
+            "all_providers_rate_limited"
+            if records and all(item["rate_limited"] for item in records)
+            else "all_providers_unavailable"
+        )
+        logger.error(
+            "all_providers_exhausted reason=%s total_provider_attempts=%d "
+            "attempts=%s",
+            reason, len(records), records,
+        )
+        raise AllProvidersExhaustedError(
+            reason, last_error=last_error, attempts=records
+        ) from last_error
 
     def _attempt_provider(
         self,
@@ -663,11 +755,28 @@ class ResilientStructuredOutputClient:
         provider_name: str,
         request: dict[str, object],
         attempts: int,
+        records: list[dict[str, object]],
     ) -> BaseModel:
-        logger.info("Selected structured-output provider: %s", provider_name)
+        logger.info("provider_selected provider=%s", provider_name)
         for attempt in range(1, attempts + 1):
             cooldown = self._cooldowns.remaining(provider_name)
             if cooldown > 0 and attempt == 1:
+                if cooldown > self._failover_threshold_seconds:
+                    error = ProviderTokenBudgetError(
+                        f"{provider_name} cooldown {cooldown:.2f}s exceeds "
+                        f"failover threshold {self._failover_threshold_seconds:.2f}s"
+                    )
+                    records.append(self._attempt_record(
+                        provider_name, 0, error, retry_after=cooldown,
+                        rate_limited=True,
+                    ))
+                    logger.warning(
+                        "provider_failover_required provider=%s "
+                        "retry_after_seconds=%.2f threshold_seconds=%.2f",
+                        provider_name, cooldown,
+                        self._failover_threshold_seconds,
+                    )
+                    raise error
                 logger.info(
                     "Structured-output provider cooldown provider=%s "
                     "retry_count=%d cooldown_seconds=%.2f",
@@ -676,11 +785,20 @@ class ResilientStructuredOutputClient:
                 self._sleep(cooldown)
             try:
                 result = provider.generate_structured(**request)
+                records.append({
+                    "provider": provider_name, "attempt": attempt,
+                    "error_type": "none", "message": "success",
+                    "rate_limited": False, "retry_after_seconds": 0.0,
+                })
                 logger.info("Final structured-output provider used: %s", provider_name)
                 return result
             except Exception as error:
                 rate_limited = is_rate_limit_error(error)
                 delay = self._retry_delay(error, attempt)
+                records.append(self._attempt_record(
+                    provider_name, attempt, error, retry_after=delay,
+                    rate_limited=rate_limited,
+                ))
                 if rate_limited:
                     self._cooldowns.start(provider_name, delay)
                 logger.warning(
@@ -694,19 +812,44 @@ class ResilientStructuredOutputClient:
                     delay if rate_limited else 0,
                 )
                 if (
-                    not (rate_limited or is_transient_provider_error(error))
+                    rate_limited
+                    and delay > self._failover_threshold_seconds
+                ):
+                    logger.warning(
+                        "provider_failover_required provider=%s retry_reason=429 "
+                        "retry_after_seconds=%.2f threshold_seconds=%.2f",
+                        provider_name, delay, self._failover_threshold_seconds,
+                    )
+                    raise
+                if (
+                    not is_transient_provider_error(error)
                     or attempt == attempts
                 ):
                     raise
                 logger.info(
                     "Retrying structured-output provider provider=%s "
-                    "retry_count=%d cooldown_seconds=%.2f attempt=%d/%d",
-                    provider_name, attempt, delay,
+                    "retry_count=%d retry_reason=%s retry_after_seconds=%.2f "
+                    "attempt=%d/%d",
+                    provider_name, attempt, type(error).__name__, delay,
                     attempt + 1,
                     attempts,
                 )
                 self._sleep(delay)
         raise AssertionError("Provider attempt loop did not return or raise")
+
+    @staticmethod
+    def _attempt_record(
+        provider: str, attempt: int, error: Exception, *,
+        retry_after: float, rate_limited: bool,
+    ) -> dict[str, object]:
+        return {
+            "provider": provider,
+            "attempt": attempt,
+            "error_type": type(error).__name__,
+            "message": str(error),
+            "rate_limited": rate_limited,
+            "retry_after_seconds": round(retry_after, 3),
+        }
 
     def _retry_delay(self, error: Exception, attempt: int) -> float:
         backoff = min(

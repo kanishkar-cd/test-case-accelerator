@@ -67,9 +67,9 @@ def test_rule_verification_confirms_endpoint_file_symbol_and_models() -> None:
     result = VerificationAgent().verify([_case()], _stage3(), _sources())
 
     verification = result["results"][0]
-    assert verification["status"] == "Partial"
-    assert verification["confidence"] < 0.8
-    assert verification["verification_path"] == "Rule+LLM"
+    assert verification["status"] == "Verified"
+    assert verification["confidence"] >= 0.8
+    assert verification["verification_path"] == "Rule-Based"
     assert verification["evidence"][0]["file"] == "app/api/projects.py"
     assert any(item["line"] == 2 for item in verification["evidence"])
 

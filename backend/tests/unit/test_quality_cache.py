@@ -60,7 +60,7 @@ def test_quality_cache_miss_persists_and_stores_completed_result() -> None:
     assert result is optimized
     loop.run.assert_called_once()
     service._code_understanding_repository.save_quality_optimization.assert_called_once()
-    cache.set.assert_called_once()
+    assert cache.set.call_count == 2
 
 
 def test_quality_cache_hit_skips_optimization_and_persists() -> None:
@@ -77,7 +77,7 @@ def test_quality_cache_hit_skips_optimization_and_persists() -> None:
     service._code_understanding_repository.save_quality_optimization.assert_called_once_with(
         run, {"processing_status": "completed"}
     )
-    cache.set.assert_not_called()
+    assert all(call.args[0] != "quality:key" for call in cache.set.call_args_list)
 
 
 def test_partial_quality_optimization_is_not_cached() -> None:
@@ -89,7 +89,7 @@ def test_partial_quality_optimization_is_not_cached() -> None:
     assert service.optimize_test_quality(
         project_id, run.id, [_case()], _verification()
     ) is optimized
-    cache.set.assert_not_called()
+    assert all(call.args[0] != "quality:key" for call in cache.set.call_args_list)
 
 
 def test_redis_unavailable_falls_back_to_quality_optimization() -> None:

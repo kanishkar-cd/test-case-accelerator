@@ -110,7 +110,9 @@ class DependencyRepository:
                 entry.error_message = error_message
             entry.updated_at = now
         try:
-            self._session.commit()
+            # Pipeline stage/result writes establish the durable transaction
+            # boundaries; status rows only need to be visible in this transaction.
+            self._session.flush()
         except SQLAlchemyError:
             self._session.rollback()
             raise

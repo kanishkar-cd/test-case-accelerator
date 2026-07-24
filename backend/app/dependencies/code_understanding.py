@@ -28,6 +28,7 @@ from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingService,
 )
 from app.services.quality_loop_service import QualityLoopService
+from app.services.runtime.runtime_preparation_service import RuntimePreparationService
 from app.infrastructure.redis import CacheManager, get_cache_manager
 
 
@@ -97,9 +98,11 @@ def _get_structured_output_client(
         fallback,
         primary_name=settings.primary_llm_provider,
         fallback_name=settings.fallback_llm_provider,
-        max_attempts=settings.test_verification_max_provider_attempts,
+        max_attempts=settings.max_provider_retries + 1,
         retry_base_delay=settings.test_verification_retry_base_delay,
         max_retry_delay=settings.test_verification_max_retry_delay,
+        failover_threshold_seconds=settings.provider_failover_threshold_seconds,
+        enable_failover=settings.enable_provider_failover,
     )
 
 
@@ -206,8 +209,14 @@ def get_code_understanding_service(
         test_verification_agent=test_verification_agent,
         quality_evaluation_agent=quality_evaluation_agent,
         quality_loop_service=quality_loop_service,
+        runtime_preparation_service=RuntimePreparationService(),
         quality_threshold=settings.test_quality_threshold,
         cache_manager=cache_manager,
+        stage3_provider_cache_ttl=settings.stage3_provider_cache_ttl_seconds,
+        enable_stage3_cache=settings.enable_stage3_cache,
+        stage3_enrichment_cache_ttl=settings.stage3_enrichment_cache_ttl_seconds,
+        runtime_preparation_cache_ttl=settings.runtime_preparation_cache_ttl_seconds,
+        checkpoint_cache_ttl=settings.pipeline_checkpoint_cache_ttl_seconds,
     )
 
 

@@ -6,12 +6,16 @@ from dataclasses import dataclass
 from functools import lru_cache
 from threading import Lock
 
-STAGES = ("stage3", "stage4", "stage5", "stage6")
+STAGES = ("stage3", "stage4", "stage5", "stage6", "runtime_preparation")
 PREFIX_STAGE = {
     "code-understanding": "stage3",
     "test-generation": "stage4",
     "verification": "stage5",
     "quality": "stage6",
+    "quality-checkpoint": "stage6",
+    "code-provider": "stage3",
+    "code-enriched": "stage3",
+    "runtime-preparation": "runtime_preparation",
 }
 
 
@@ -106,6 +110,12 @@ class CacheMetricsRegistry:
             return {
                 **stages,
                 "overall_hit_ratio": round(total_hits / requests, 4) if requests else 0.0,
+                "overall_miss_ratio": round(total_misses / requests, 4) if requests else 0.0,
+                "average_lookup_time_ms": round(
+                    sum(item.read_latency_total_ms for item in self._stages.values())
+                    / sum(item.read_operations for item in self._stages.values()),
+                    3,
+                ) if sum(item.read_operations for item in self._stages.values()) else 0.0,
                 "cache_evictions": self._server_evictions,
             }
 

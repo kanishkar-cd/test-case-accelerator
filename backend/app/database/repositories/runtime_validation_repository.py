@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database.models.runtime_validation import (
@@ -37,6 +38,22 @@ class RuntimeValidationRepository:
 
     def get_by_id(self, run_id: uuid.UUID) -> RuntimeValidationRun | None:
         return self._session.get(RuntimeValidationRun, run_id)
+
+    def get_latest_by_source_run_id(
+        self, source_stage_run_id: uuid.UUID
+    ) -> RuntimeValidationRun | None:
+        return self._session.scalar(
+            select(RuntimeValidationRun)
+            .where(
+                RuntimeValidationRun.source_stage_run_id
+                == source_stage_run_id
+            )
+            .order_by(
+                RuntimeValidationRun.created_at.desc(),
+                RuntimeValidationRun.id.desc(),
+            )
+            .limit(1)
+        )
 
     def mark_running(self, run: RuntimeValidationRun) -> None:
         run.status = RuntimeValidationStatus.RUNNING

@@ -7,6 +7,7 @@ from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingService,
 )
 from app.services.ingestion.storage_service import StorageService
+import pytest
 
 
 def _service_fixture(tmp_path):
@@ -70,9 +71,9 @@ def test_code_understanding_cache_miss_executes_and_stores(tmp_path) -> None:
 
     assert result is repository.complete.return_value
     agent.analyze.assert_called_once()
-    key = cache.get.call_args.args[0]
+    key = cache.get.call_args_list[0].args[0]
     assert key.startswith(f"code-understanding:{project_id}:")
-    cache.set.assert_called_once()
+    assert cache.set.call_count == 2
 
 
 def test_code_understanding_cache_hit_skips_agent_and_new_run(tmp_path) -> None:
@@ -110,3 +111,16 @@ def test_source_change_uses_a_new_content_addressed_key(tmp_path) -> None:
     second_key = cache.get.call_args.args[0]
 
     assert first_key != second_key
+
+
+def test_failed_stage3_response_is_never_cached(tmp_path) -> None:
+    service, cache, agent, _, _, project_id, dependency_run_id = (
+        _service_fixture(tmp_path)
+    )
+    cache.get.return_value = None
+    agent.analyze.side_effect = RuntimeError("provider failed")
+
+    with pytest.raises(RuntimeError, match="provider failed"):
+        service.understand(project_id, dependency_run_id)
+
+    cache.set.assert_not_called()

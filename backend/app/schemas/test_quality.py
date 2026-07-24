@@ -159,3 +159,10 @@ class QualityLoopResult(BaseModel):
     final_exit_reason: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    optimization_limit_reached: bool = False
+    iterations_performed: int = Field(default=1, ge=1)
+    configured_iteration_limit: int = Field(default=2, ge=1)
+    executed_regeneration_batches: int = Field(default=0, ge=0)
+    configured_regeneration_batch_limit: int = Field(default=2, ge=1)
+    final_quality_score: float = Field(default=0, ge=0, le=100)
+    stop_reason: str = ""

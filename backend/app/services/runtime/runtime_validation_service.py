@@ -3,10 +3,15 @@ from __future__ import annotations
 import uuid
 
 from app.database.models.runtime_validation import RuntimeValidationRun
+from app.database.models.code_understanding import CodeUnderstandingStatus
 from app.database.repositories.code_understanding_repository import CodeUnderstandingRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.database.repositories.runtime_validation_repository import RuntimeValidationRepository
 from app.schemas.runtime_validation import RuntimeValidationReport
+from app.schemas.runtime_preparation import (
+    RuntimeExecutionPlan,
+    RuntimeExecutionTarget,
+)
 from app.schemas.test_case import TestCase
 from app.services.ingestion.storage_service import StorageService
 from app.services.runtime.execution_manager import ExecutionManager
@@ -63,19 +68,42 @@ class RuntimeValidationService:
         )
         if source_run is None or source_run.project_id != project_id:
             raise RuntimeSourceRunNotFoundError("Stage 6 source run not found")
-        if source_run.status != "completed":
+        if source_run.status != "completed" and not (
+            source_run.status == CodeUnderstandingStatus.RUNNING
+            and source_run.failed_stage == "runtime_validation"
+        ):
             raise RuntimeArtifactNotReadyError("Stage 6 source run is not completed")
-        optimization = (source_run.result or {}).get("quality_optimization")
-        suite = optimization.get("optimized_test_suite") if isinstance(optimization, dict) else None
-        if not isinstance(suite, list):
-            raise RuntimeArtifactNotReadyError(
-                "A completed Stage 6 optimized test suite is required"
+        result = source_run.result or {}
+        plan_payload = result.get("runtime_execution_plan")
+        preparation_failures: list[dict] = []
+        if plan_payload is not None:
+            plan = RuntimeExecutionPlan.model_validate(plan_payload)
+            test_cases, preparation_failures = self._from_runtime_plan(plan)
+            available_ids = {target.test_case_id for target in plan.targets}
+        else:
+            optimization = result.get("quality_optimization")
+            suite = (
+                optimization.get("optimized_test_suite")
+                if isinstance(optimization, dict) else None
             )
-        test_cases = [TestCase.model_validate(item) for item in suite]
+            if not isinstance(suite, list):
+                raise RuntimeArtifactNotReadyError(
+                    "A runtime execution plan or completed Stage 6 optimized "
+                    "test suite is required"
+                )
+            test_cases = [TestCase.model_validate(item) for item in suite]
+            available_ids = {case.id for case in test_cases}
         if test_case_ids is not None:
             requested = set(test_case_ids)
-            test_cases = [case for case in test_cases if case.id in requested]
-            missing = requested - {case.id for case in test_cases}
+            test_cases = [
+                case for case in test_cases
+                if self._test_case_id(case) in requested
+            ]
+            preparation_failures = [
+                item for item in preparation_failures
+                if item["test_case_id"] in requested
+            ]
+            missing = requested - available_ids
             if missing:
                 raise RuntimeArtifactNotReadyError(
                     f"Unknown test case IDs: {', '.join(sorted(missing))}"
@@ -95,6 +123,7 @@ class RuntimeValidationService:
                 test_cases=test_cases,
                 base_url=base_url,
                 timeout_seconds=timeout_seconds,
+                preparation_failures=preparation_failures,
             )
             self._runtime_runs.complete(
                 run,
@@ -105,7 +134,90 @@ class RuntimeValidationService:
             return run
         except Exception as error:
             self._runtime_runs.fail(run, str(error))
+            self._code_runs.fail(
+                source_run, str(error), failed_stage="runtime_validation"
+            )
             raise
+
+    def retry_pipeline(
+        self, source_run_id: uuid.UUID, *, timeout_seconds: int = 120
+    ) -> RuntimeValidationRun:
+        """Retry Stage 7 using its previous immutable inputs."""
+        source_run = self._code_runs.get_by_id(source_run_id)
+        if (
+            source_run is None
+            or source_run.status != CodeUnderstandingStatus.FAILED
+            or source_run.failed_stage != "runtime_validation"
+        ):
+            raise RuntimeArtifactNotReadyError(
+                "Runtime Validation is not the failed pipeline stage"
+            )
+        previous = self._runtime_runs.get_latest_by_source_run_id(source_run_id)
+        if previous is None or previous.status != "failed":
+            raise RuntimeArtifactNotReadyError(
+                "Failed Runtime Validation run not found"
+            )
+        self._code_runs.prepare_retry(source_run)
+        try:
+            retried = self.run(
+                project_id=source_run.project_id,
+                code_understanding_run_id=source_run.id,
+                base_url=previous.base_url,
+                test_case_ids=None,
+                timeout_seconds=timeout_seconds,
+            )
+            self._code_runs.complete(source_run, dict(source_run.result or {}))
+            return retried
+        except Exception:
+            # run() records both Runtime Validation and pipeline failure state.
+            raise
+
+    @staticmethod
+    def _test_case_id(case: TestCase | RuntimeExecutionTarget) -> str:
+        return case.id if isinstance(case, TestCase) else case.test_case_id
+
+    @staticmethod
+    def _from_runtime_plan(
+        plan: RuntimeExecutionPlan,
+    ) -> tuple[list[RuntimeExecutionTarget], list[dict]]:
+        global_issues: dict[str, list] = {}
+        for issue in plan.issues:
+            global_issues.setdefault(issue.test_case_id, []).append(issue)
+
+        executable: list[RuntimeExecutionTarget] = []
+        failures: list[dict] = []
+        for target in plan.targets:
+            issues = target.issues or global_issues.get(target.test_case_id, [])
+            if target.executable and not issues:
+                executable.append(target)
+                continue
+            reasons = [
+                {
+                    "code": issue.code,
+                    "message": issue.message,
+                }
+                for issue in issues
+            ]
+            if not reasons:
+                reasons = [{
+                    "code": "not_executable",
+                    "message": "Runtime Preparation marked the test non-executable",
+                }]
+            failures.append({
+                "test_case_id": target.test_case_id,
+                "runtime_status": "NotExecutable",
+                "expected_result": {
+                    "source": "Runtime Preparation",
+                    "issues": reasons,
+                },
+                "actual_result": None,
+                "assertion_failure": "; ".join(
+                    reason["message"] for reason in reasons
+                ),
+                "logs": None,
+                "execution_time_ms": 0.0,
+            })
+        return executable, failures
 
     def get_run(self, run_id: uuid.UUID) -> RuntimeValidationRun:
         run = self._runtime_runs.get_by_id(run_id)

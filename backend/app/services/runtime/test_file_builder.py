@@ -8,6 +8,7 @@ from typing import Any
 
 from jinja2 import Template
 
+from app.schemas.runtime_preparation import RuntimeExecutionTarget
 from app.schemas.test_case import TestCase
 
 
@@ -78,18 +79,26 @@ class TestFileBuilder:
     """Compile only explicitly described HTTP cases into a pytest module."""
 
     def build(
-        self, test_cases: list[TestCase], *, workspace: Path, base_url: str
+        self,
+        test_cases: list[TestCase | RuntimeExecutionTarget],
+        *,
+        workspace: Path,
+        base_url: str,
     ) -> TestBuildResult:
         result_directory = workspace / "runtime-results"
         result_directory.mkdir(parents=True, exist_ok=True)
         compiled, executable, rejected = [], [], []
         used_names: set[str] = set()
         for case in test_cases:
+            case_id = (
+                case.test_case_id
+                if isinstance(case, RuntimeExecutionTarget) else case.id
+            )
             specification, reason = self._http_specification(case, base_url)
             if specification is None:
                 rejected.append(self._not_executable(case, reason or "Missing runtime information"))
                 continue
-            name = self._function_name(case.id, used_names)
+            name = self._function_name(case_id, used_names)
             used_names.add(name)
             compiled.append({
                 "function_name": name,
@@ -103,7 +112,7 @@ class TestFileBuilder:
                 "has_expected_body": repr(specification["expected_body"] is not None),
             })
             executable.append(ExecutableTest(
-                case_id=case.id,
+                case_id=case_id,
                 function_name=name,
                 result_key=name,
                 method=specification["method"],
@@ -125,8 +134,10 @@ class TestFileBuilder:
         return TestBuildResult(test_file, executable, rejected, result_directory)
 
     def _http_specification(
-        self, case: TestCase, base_url: str
+        self, case: TestCase | RuntimeExecutionTarget, base_url: str
     ) -> tuple[dict[str, Any] | None, str | None]:
+        if isinstance(case, RuntimeExecutionTarget):
+            return self._prepared_http_specification(case, base_url)
         trace = dict(case.traceability or {})
         route_reference = next(
             (item for item in trace.get("api_routes", []) if isinstance(item, dict)), {}
@@ -175,6 +186,37 @@ class TestFileBuilder:
         }, None
 
     @staticmethod
+    def _prepared_http_specification(
+        case: RuntimeExecutionTarget, base_url: str
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        route = case.route
+        method = case.http_method
+        if not case.executable or case.issues:
+            return None, "Runtime Preparation did not mark this test executable"
+        if not isinstance(route, str) or not route.startswith("/"):
+            return None, "A prepared HTTP route is required"
+        if not isinstance(method, str) or method.upper() not in {
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+        }:
+            return None, "A supported prepared HTTP method is required"
+        for key, value in case.path_parameters.items():
+            route = route.replace("{" + str(key) + "}", str(value))
+        if re.search(r"\{[^{}]+\}", route):
+            return None, "Prepared route parameters are incomplete"
+        if case.expected_http_status is None:
+            return None, "A prepared expected HTTP status is required"
+        if case.query_parameters:
+            from urllib.parse import urlencode
+            route = f"{route}?{urlencode(case.query_parameters)}"
+        return {
+            "method": method.upper(),
+            "url": base_url.rstrip("/") + route,
+            "payload": case.request_payload,
+            "expected_status": case.expected_http_status,
+            "expected_body": case.expected_response,
+        }, None
+
+    @staticmethod
     def _function_name(case_id: str, used: set[str]) -> str:
         base = "test_" + re.sub(r"[^A-Za-z0-9_]", "_", case_id).strip("_").casefold()
         base = base if base != "test_" else "test_generated"
@@ -184,11 +226,22 @@ class TestFileBuilder:
         return candidate
 
     @staticmethod
-    def _not_executable(case: TestCase, reason: str) -> dict[str, Any]:
+    def _not_executable(
+        case: TestCase | RuntimeExecutionTarget, reason: str
+    ) -> dict[str, Any]:
+        expected = (
+            {"status_code": case.expected_http_status,
+             "body": case.expected_response}
+            if isinstance(case, RuntimeExecutionTarget)
+            else {"description": case.expected_results}
+        )
         return {
-            "test_case_id": case.id,
+            "test_case_id": (
+                case.test_case_id
+                if isinstance(case, RuntimeExecutionTarget) else case.id
+            ),
             "runtime_status": "NotExecutable",
-            "expected_result": {"description": case.expected_results},
+            "expected_result": expected,
             "actual_result": None,
             "assertion_failure": reason,
             "logs": None,

@@ -53,7 +53,7 @@ def test_diagnostics_collects_optional_server_information() -> None:
         "server": {"redis_version": "7.2"},
         "memory": {"used_memory": 1024},
         "clients": {"connected_clients": 3},
-        "stats": {"evicted_keys": 4},
+        "stats": {"evicted_keys": 4, "expired_keys": 9},
     }[section]
 
     result = RedisDiagnosticsService(client, registry).collect()
@@ -62,6 +62,11 @@ def test_diagnostics_collects_optional_server_information() -> None:
     assert result["redis"]["memory_usage_bytes"] == 1024
     assert result["redis"]["connected_clients"] == 3
     assert result["cache_evictions"] == 4
+    assert result["redis"]["expired_entries"] == 9
+    assert result["redis"]["eviction_count"] == 4
+    assert "overall_miss_ratio" in result
+    assert "average_lookup_time_ms" in result
+    assert "runtime_preparation" in result
 
 
 def test_diagnostics_returns_fallback_when_redis_is_unavailable() -> None:

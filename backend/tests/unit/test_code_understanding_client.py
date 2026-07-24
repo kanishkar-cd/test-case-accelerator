@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -7,6 +8,7 @@ from app.agents.code_understanding.agent import CodeUnderstandingResult
 from app.agents.code_understanding.client import (
     GroqStructuredOutputClient,
     MalformedStructuredResponseError,
+    ProviderTokenBudgetError,
     ReasoningUsageProfile,
     RollingTokenBudget,
     TruncatedStructuredResponseError,
@@ -120,6 +122,75 @@ def test_small_batch_budget_is_capped_below_provider_tpm() -> None:
 
     requested = sdk_client.chat.completions.create.call_args.kwargs["max_completion_tokens"]
     assert 512 <= requested < 8_000
+
+
+def _stage3_budget_client(estimated_tokens: int):
+    parsed = CodeUnderstandingResult(
+        project_summary="Example", architecture="Layered"
+    )
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(
+            message=Mock(content=parsed.model_dump_json()),
+            finish_reason="stop",
+        )]
+    )
+    client = GroqStructuredOutputClient(
+        sdk_client, "configured-model", max_completion_tokens=2_000
+    )
+    client._estimate_expected_completion_tokens = Mock(
+        return_value=estimated_tokens
+    )
+    return client, sdk_client
+
+
+def test_stage3_output_budget_safe_logs_telemetry(caplog) -> None:
+    client, sdk_client = _stage3_budget_client(1_000)
+
+    client.generate_structured(
+        system_prompt="system",
+        user_prompt="user",
+        response_model=CodeUnderstandingResult,
+        context=SimpleNamespace(dependency_run_id="run", files=[]),
+    )
+
+    sdk_client.chat.completions.create.assert_called_once()
+    assert "estimated_completion_tokens=1000" in caplog.text
+    assert "prompt_tokens=" in caplog.text
+    assert "schema_tokens=" in caplog.text
+    assert "remaining_completion_budget=1000" in caplog.text
+    assert "provider_completion_limit=2000" in caplog.text
+
+
+def test_stage3_output_budget_warns_above_eighty_percent(caplog) -> None:
+    client, sdk_client = _stage3_budget_client(1_601)
+
+    client.generate_structured(
+        system_prompt="system",
+        user_prompt="user",
+        response_model=CodeUnderstandingResult,
+        context=SimpleNamespace(dependency_run_id="run", files=[]),
+    )
+
+    sdk_client.chat.completions.create.assert_called_once()
+    assert "exceeds 80% of the provider limit" in caplog.text
+
+
+def test_stage3_output_budget_fails_before_provider_when_exceeded() -> None:
+    client, sdk_client = _stage3_budget_client(2_001)
+
+    with pytest.raises(
+        ProviderTokenBudgetError,
+        match="requires 2001 tokens but only 2000",
+    ):
+        client.generate_structured(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=CodeUnderstandingResult,
+            context=SimpleNamespace(dependency_run_id="run", files=[]),
+        )
+
+    sdk_client.chat.completions.create.assert_not_called()
 
 
 def test_rolling_window_exhaustion_routes_to_fallback_without_live_request() -> None:
@@ -359,4 +430,3 @@ def test_structured_output_client_logs_telemetry(caplog) -> None:
     assert "Files included/skipped: Included = 1, Skipped = 0" in caplog.text
     assert "Raw source size: 14" in caplog.text
     assert "===== STAGE 3 PROMPT SUMMARY =====" in caplog.text
-

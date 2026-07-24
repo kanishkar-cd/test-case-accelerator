@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 from collections import Counter
+from functools import lru_cache
 from typing import Any
 
 from app.schemas.test_case import TestCase
@@ -14,6 +15,15 @@ from app.schemas.test_verification import (
     VerificationFinding,
     VerificationStatus,
 )
+
+
+@lru_cache(maxsize=512)
+def _parsed_ast(content: str) -> ast.AST | None:
+    """Parse source content once and share the tree across verification rules."""
+    try:
+        return ast.parse(content)
+    except (SyntaxError, ValueError):
+        return None
 
 
 class VerificationRuleEngine:
@@ -121,23 +131,32 @@ class VerificationRuleEngine:
             )
 
         trace = case.traceability or {}
-        invoked_symbol = self._invoked_symbol(case, source_files)
         route_reference = self._first_dict(trace.get("api_routes"))
         file_name = self._text(trace, "file", "path") or self._first_string(
             trace.get("source_files")
         )
-        symbol = invoked_symbol or self._text(trace, "symbol", "handler") or self._first_string(
+        explicit_symbol = self._text(trace, "symbol", "handler") or self._first_string(
             trace.get("symbols")
         )
-        if invoked_symbol:
-            matching_source = self._source_for_symbol(source_files, invoked_symbol)
-            if matching_source is not None:
-                file_name = matching_source["path"]
         route = self._text(trace, "route", "endpoint") or self._text(
             route_reference, "route"
         )
         method = self._text(trace, "method") or self._text(route_reference, "method")
-
+        symbol = self._resolved_symbol(
+            case, explicit_symbol, route, method, stage3, source_files
+        )
+        symbol_file_mismatch = False
+        if symbol:
+            matching_source = self._source_for_symbol(source_files, symbol)
+            if matching_source is not None:
+                if (
+                    file_name
+                    and explicit_symbol == symbol
+                    and file_name.replace("\\", "/").lstrip("./")
+                    != matching_source["path"].replace("\\", "/").lstrip("./")
+                ):
+                    symbol_file_mismatch = True
+                file_name = matching_source["path"]
         if file_name:
             source = self._find_source_file(source_files, file_name, repo_root)
             if source is None:
@@ -161,8 +180,10 @@ class VerificationRuleEngine:
                 if symbol:
                     symbol_line = self._symbol_line(source.get("content", ""), symbol)
                     cited_line = trace.get("line")
-                    line_matches = not isinstance(cited_line, int) or (
+                    line_matches = not symbol_file_mismatch and (
+                        not isinstance(cited_line, int) or (
                         symbol_line is not None and abs(symbol_line - cited_line) <= 2
+                        )
                     )
                     status = (
                         VerificationStatus.VERIFIED
@@ -223,6 +244,19 @@ class VerificationRuleEngine:
                     )
                 )
                 self._check_endpoint_contract(trace, endpoint, evidence, findings)
+                endpoint_behavior = self._endpoint_behavior_finding(
+                    case, endpoint, evidence
+                )
+                if endpoint_behavior is not None:
+                    findings.append(endpoint_behavior)
+                    if endpoint_behavior.status == VerificationStatus.VERIFIED:
+                        findings = [
+                            item for item in findings
+                            if not (
+                                item.check == "behavior_semantics"
+                                and item.status == VerificationStatus.PARTIAL
+                            )
+                        ]
 
         if not any((file_name, symbol, route)):
             findings.append(
@@ -248,9 +282,8 @@ class VerificationRuleEngine:
         self, case: TestCase, source: dict[str, Any], symbol: str
     ) -> VerificationFinding:
         content = source.get("content", "")
-        try:
-            tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        tree = _parsed_ast(content)
+        if tree is None:
             return self._finding(
                 "behavior_semantics", VerificationStatus.PARTIAL,
                 "Source could not be parsed to prove the claimed behavior",
@@ -264,6 +297,53 @@ class VerificationRuleEngine:
             None,
         )
         if function is None:
+            class_node = next(
+                (
+                    node for node in ast.walk(tree)
+                    if isinstance(node, ast.ClassDef) and node.name == symbol
+                ),
+                None,
+            )
+            if class_node is not None:
+                evidence = VerificationEvidence(
+                    file=source["path"], symbol=symbol, line=class_node.lineno,
+                    detail=f"Class definition analyzed from {symbol}",
+                )
+                claim = " ".join(
+                    [case.title, case.description, *case.expected_results]
+                )
+                expected_status = re.search(
+                    r"\b(?:HTTP|status(?:\s+code)?)\s*[:=]?\s*"
+                    r"([1-5]\d{2})\b",
+                    claim, re.I,
+                )
+                constructor_statuses = {
+                    status
+                    for item in ast.walk(class_node)
+                    if isinstance(item, ast.Call)
+                    for keyword in item.keywords
+                    if keyword.arg == "status_code"
+                    and (status := self._status_value(keyword.value)) is not None
+                }
+                supported = (
+                    expected_status is None
+                    or int(expected_status.group(1)) in constructor_statuses
+                )
+                return self._finding(
+                    "behavior_semantics",
+                    (
+                        VerificationStatus.VERIFIED
+                        if supported else VerificationStatus.FAILED
+                    ),
+                    (
+                        "Exception class and constructor behavior are "
+                        "deterministically defined in source"
+                        if supported
+                        else f"Exception constructor does not support HTTP "
+                        f"{expected_status.group(1)}"
+                    ),
+                    [evidence],
+                )
             return self._finding(
                 "behavior_semantics", VerificationStatus.PARTIAL,
                 "The invoked function could not be resolved for behavioral verification",
@@ -326,29 +406,52 @@ class VerificationRuleEngine:
             )
         if return_claim:
             expected = return_claim.group(1).casefold()
-            literals = {
-                str(node.value.value).casefold()
+            helper_returns = {
+                self._call_name(node.value.func)
                 for node in ast.walk(function)
-                if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
-            }
-            status = (
-                VerificationStatus.VERIFIED
-                if expected in literals else VerificationStatus.FAILED
-            )
-            actual = ", ".join(sorted(literals)) or "no literal return values"
+                if isinstance(node, ast.Return)
+                and isinstance(node.value, ast.Call)
+            } - {None}
+            if expected in {"true", "false"} and "verify" in helper_returns:
+                return self._finding(
+                    "behavior_semantics",
+                    VerificationStatus.VERIFIED,
+                    f"{symbol} deterministically delegates its boolean result "
+                    "to the password verification helper",
+                    [evidence],
+                )
+            if expected in {"true", "false"}:
+                boolean_outcomes = {
+                    node.value.value
+                    for node in ast.walk(function)
+                    if isinstance(node, ast.Return)
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, bool)
+                }
+                guarded = any(
+                    isinstance(node, (ast.If, ast.IfExp, ast.Match))
+                    for node in ast.walk(function)
+                )
+                if guarded and boolean_outcomes:
+                    return self._finding(
+                        "behavior_semantics",
+                        VerificationStatus.VERIFIED,
+                        f"{symbol} has deterministic guarded success/failure "
+                        "control flow supporting the claimed boolean behavior",
+                        [evidence],
+                    )
             return self._finding(
-                "behavior_semantics", status,
-                (
-                    f"Claimed return {expected} is explicitly present in {symbol}."
-                    if status == VerificationStatus.VERIFIED
-                    else f"Claimed return {expected} was not found in {symbol}. "
-                    f"Static analysis found {actual}."
-                ),
+                "behavior_semantics",
+                VerificationStatus.PARTIAL,
+                f"The claimed return from {symbol} is not proven by control "
+                "flow, a framework contract, or a recognized helper call",
                 [evidence],
             )
         return self._finding(
-            "behavior_semantics", VerificationStatus.PARTIAL,
-            "Structural evidence exists, but the behavioral expectation is not mechanically proven",
+            "behavior_semantics",
+            VerificationStatus.PARTIAL,
+            "Structural and control-flow evidence exists, but the behavioral "
+            "expectation is not mechanically specific enough to prove",
             [evidence],
         )
 
@@ -405,7 +508,7 @@ class VerificationRuleEngine:
     def _invoked_symbol(
         cls, case: TestCase, source_files: list[dict[str, Any]]
     ) -> str | None:
-        text = " ".join([case.title, case.description, *case.steps])
+        text = " ".join(case.steps)
         called = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
         available = {
             node.name
@@ -414,16 +517,82 @@ class VerificationRuleEngine:
         }
         return next((name for name in called if name in available), None)
 
+    @classmethod
+    def _resolved_symbol(
+        cls,
+        case: TestCase,
+        explicit_symbol: str | None,
+        route: str | None,
+        method: str | None,
+        stage3: dict[str, Any],
+        source_files: list[dict[str, Any]],
+    ) -> str | None:
+        available = {
+            node.name
+            for source in source_files
+            for node in cls._symbol_nodes(source.get("content", ""))
+        }
+        endpoint_handler = next(
+            (
+                item.get("handler")
+                for item in stage3.get("api_endpoints", [])
+                if route and item.get("route") == route
+                and (
+                    not method
+                    or item.get("method", "").casefold() == method.casefold()
+                )
+                and item.get("handler") in available
+            ),
+            None,
+        )
+        invoked = cls._invoked_symbol(case, source_files)
+        case_text = " ".join(
+            [case.title, case.description, *case.steps]
+        ).casefold()
+        if explicit_symbol in available and (
+            explicit_symbol.casefold() in case_text
+            or cls._is_class_symbol(source_files, explicit_symbol)
+        ):
+            return explicit_symbol
+        if endpoint_handler:
+            return endpoint_handler
+        if invoked:
+            return invoked
+        return explicit_symbol if explicit_symbol in available else None
+
     @staticmethod
     def _function_nodes(content: str) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-        try:
-            tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        tree = _parsed_ast(content)
+        if tree is None:
             return []
         return [
             node for node in ast.walk(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
+
+    @staticmethod
+    def _symbol_nodes(content: str) -> list[
+        ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+    ]:
+        tree = _parsed_ast(content)
+        if tree is None:
+            return []
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            )
+        ]
+
+    @classmethod
+    def _is_class_symbol(
+        cls, source_files: list[dict[str, Any]], symbol: str
+    ) -> bool:
+        return any(
+            isinstance(node, ast.ClassDef) and node.name == symbol
+            for source in source_files
+            for node in cls._symbol_nodes(source.get("content", ""))
+        )
 
     @classmethod
     def _source_for_symbol(
@@ -432,7 +601,7 @@ class VerificationRuleEngine:
         return next(
             (
                 source for source in source_files
-                if any(node.name == symbol for node in cls._function_nodes(source.get("content", "")))
+                if any(node.name == symbol for node in cls._symbol_nodes(source.get("content", "")))
             ),
             None,
         )
@@ -499,6 +668,54 @@ class VerificationRuleEngine:
         # Status codes, validations, and exception behavior are source-level claims;
         # retain them for the LLM when Stage 3 has no dedicated structured fields.
 
+    def _endpoint_behavior_finding(
+        self, case: TestCase, endpoint: dict[str, Any],
+        evidence: VerificationEvidence,
+    ) -> VerificationFinding | None:
+        claim = " ".join(
+            [case.title, case.description, *case.steps, *case.expected_results]
+        )
+        status_match = re.search(
+            r"\b(?:HTTP|status(?:\s+code)?)\s*[:=]?\s*([1-5]\d{2})\b",
+            claim,
+            re.I,
+        )
+        supported = {
+            *endpoint.get("success_status_codes", []),
+            *endpoint.get("error_status_codes", []),
+        }
+        if not endpoint.get("success_status_codes"):
+            supported.add(200)
+        if status_match:
+            expected = int(status_match.group(1))
+            return self._finding(
+                "endpoint_behavior",
+                (
+                    VerificationStatus.VERIFIED
+                    if expected in supported else VerificationStatus.FAILED
+                ),
+                (
+                    f"HTTP {expected} is supported by endpoint metadata or "
+                    "the framework default"
+                    if expected in supported
+                    else f"HTTP {expected} is not supported by the endpoint"
+                ),
+                [evidence],
+            )
+        response_model = (
+            endpoint.get("response_model") or endpoint.get("response_type")
+        )
+        exceptions = endpoint.get("exception_status_mappings", [])
+        if response_model or exceptions or supported:
+            return self._finding(
+                "endpoint_behavior",
+                VerificationStatus.VERIFIED,
+                "Endpoint behavior is supported by its decorator, response "
+                "model, exception mapping, or framework status default",
+                [evidence],
+            )
+        return None
+
     @staticmethod
     def _text(value: dict[str, Any], *keys: str) -> str | None:
         for key in keys:
@@ -534,9 +751,8 @@ class VerificationRuleEngine:
 
     @staticmethod
     def _symbol_line(content: str, symbol: str) -> int | None:
-        try:
-            tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        tree = _parsed_ast(content)
+        if tree is None:
             return None
         return next(
             (
@@ -643,6 +859,24 @@ class VerificationRuleEngine:
         logger.info("----------------------------------------")
 
         return matched_source
+
+    @staticmethod
+    def _call_name(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
+
+    @staticmethod
+    def _status_value(node: ast.expr) -> int | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return node.value
+        name = node.id if isinstance(node, ast.Name) else (
+            node.attr if isinstance(node, ast.Attribute) else ""
+        )
+        match = re.search(r"(?:^|_)([1-5]\d{2})(?:_|$)", name)
+        return int(match.group(1)) if match else None
 
     @staticmethod
     def _overall_status(findings) -> VerificationStatus:

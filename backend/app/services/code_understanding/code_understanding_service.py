@@ -6,6 +6,7 @@ import uuid
 import logging
 import hashlib
 import json
+import time
 from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,6 +23,9 @@ from app.schemas.enums import Category
 from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
 from app.agents.quality_evaluation.agent import TestQualityEvaluationAgent
 from app.services.quality_loop_service import QualityLoopService
+from app.services.runtime.runtime_preparation_service import (
+    RuntimePreparationService,
+)
 from app.database.models.code_understanding import CodeUnderstandingRun, CodeUnderstandingStatus
 from app.database.repositories.code_understanding_repository import (
     CodeUnderstandingRepository,
@@ -81,8 +85,14 @@ class CodeUnderstandingService:
         test_verification_agent: TestVerificationAgent | None = None,
         quality_evaluation_agent: TestQualityEvaluationAgent | None = None,
         quality_loop_service: QualityLoopService | None = None,
+        runtime_preparation_service: RuntimePreparationService | None = None,
         quality_threshold: float = 90,
         cache_manager: CacheManager | None = None,
+        enable_stage3_cache: bool = True,
+        stage3_provider_cache_ttl: int = int(CacheTTL.CODE_UNDERSTANDING_CACHE),
+        stage3_enrichment_cache_ttl: int = int(CacheTTL.CODE_UNDERSTANDING_CACHE),
+        runtime_preparation_cache_ttl: int = int(CacheTTL.QUALITY_CACHE),
+        checkpoint_cache_ttl: int = int(CacheTTL.QUALITY_CACHE),
     ) -> None:
         if max_file_characters <= 0 or max_total_characters <= 0:
             raise ValueError("Code-understanding context limits must be positive")
@@ -96,12 +106,20 @@ class CodeUnderstandingService:
         self._test_verification_agent = test_verification_agent
         self._quality_evaluation_agent = quality_evaluation_agent
         self._quality_loop_service = quality_loop_service
+        self._runtime_preparation_service = (
+            runtime_preparation_service or RuntimePreparationService()
+        )
         self._quality_threshold = quality_threshold
         self._model_name = model_name
         self._prompt_version = prompt_version
         self._max_file_characters = max_file_characters
         self._max_total_characters = max_total_characters
         self._cache_manager = cache_manager
+        self._enable_stage3_cache = enable_stage3_cache
+        self._stage3_provider_cache_ttl = stage3_provider_cache_ttl
+        self._stage3_enrichment_cache_ttl = stage3_enrichment_cache_ttl
+        self._runtime_preparation_cache_ttl = runtime_preparation_cache_ttl
+        self._checkpoint_cache_ttl = checkpoint_cache_ttl
 
     def run(
         self,
@@ -111,6 +129,25 @@ class CodeUnderstandingService:
         """Run the backward-compatible Stage 3 -> 4 -> 5 pipeline."""
         return self._execute_understanding(
             project_id, dependency_run_id, include_pipeline=True
+        )
+
+    def retry(self, run_id: uuid.UUID) -> CodeUnderstandingRun:
+        """Resume a failed pipeline run from its first incomplete stage."""
+        run = self._code_understanding_repository.get_by_id(run_id)
+        if run is None:
+            raise CodeUnderstandingRunNotFoundError(
+                "Pipeline run not found"
+            )
+        if run.status != CodeUnderstandingStatus.FAILED:
+            raise CodeUnderstandingRunNotReadyError(
+                "Only failed pipeline runs can be retried"
+            )
+        self._code_understanding_repository.prepare_retry(run)
+        return self._execute_understanding(
+            run.project_id,
+            run.dependency_run_id,
+            include_pipeline=True,
+            resume_run_id=run.id,
         )
 
     def understand(
@@ -129,7 +166,9 @@ class CodeUnderstandingService:
         dependency_run_id: uuid.UUID,
         *,
         include_pipeline: bool,
+        resume_run_id: uuid.UUID | None = None,
     ) -> CodeUnderstandingRun:
+        stage3_started = time.perf_counter()
         project = self._project_repository.get_by_id(project_id, for_update=True)
         if project is None:
             raise ProjectNotFoundError("Project not found")
@@ -148,7 +187,12 @@ class CodeUnderstandingService:
 
         # Check if we can resume an existing run (idempotency check)
         runs = self._code_understanding_repository.get_by_dependency_run_id(dependency_run_id)
-        if runs:
+        if resume_run_id is not None:
+            run = self._code_understanding_repository.get_by_id(resume_run_id)
+            if run is None:
+                raise CodeUnderstandingRunNotFoundError("Pipeline run not found")
+            stage3_payload = dict(run.result or {})
+        elif runs:
             run = runs[0]
             if run.status == CodeUnderstandingStatus.COMPLETED:
                 return run
@@ -171,20 +215,33 @@ class CodeUnderstandingService:
             project.storage_path,
         )
         cache_key: str | None = None
-        if not include_pipeline and self._cache_manager is not None:
+        content_hash: str | None = None
+        if (
+            self._cache_manager is not None
+            and getattr(self, "_enable_stage3_cache", True)
+        ):
             content_hash = self._source_content_hash(
                 project_id, source_directory, dependency_run.files
             )
             cache_key = CacheKeyBuilder.code_understanding_content(
                 project_id, content_hash
             )
-            cached = self._cache_manager.get(cache_key)
-            cached_run = self._load_cached_run(cached)
-            if cached_run is not None:
-                logger.info("CACHE HIT stage=code-understanding project_id=%s", project_id)
-                return cached_run
-            logger.info("CACHE MISS stage=code-understanding project_id=%s", project_id)
+            if not include_pipeline:
+                cached = self._cache_manager.get(cache_key)
+                cached_run = self._load_cached_run(cached)
+                if cached_run is not None:
+                    logger.info(
+                        "stage3_cache event=hit reuse=true project_id=%s "
+                        "execution_seconds=%.3f",
+                        project_id, time.perf_counter() - stage3_started,
+                    )
+                    return cached_run
+                logger.info(
+                    "stage3_cache event=miss reuse=false project_id=%s",
+                    project_id,
+                )
 
+        current_stage = "stage_3"
         try:
             # Build context lazily only when needed by stage 3 or stage 5/6
             context = None
@@ -204,19 +261,96 @@ class CodeUnderstandingService:
                     source_directory=source_directory,
                     discovered_files=dependency_run.files,
                 )
-                result = self._agent.analyze(
-                    context,
-                    max_file_characters=self._max_file_characters,
-                    max_total_characters=self._max_total_characters,
+                enriched_key = (
+                    CacheKeyBuilder.enriched_stage3(project_id, content_hash)
+                    if content_hash is not None else None
                 )
+                cached_enriched = (
+                    self._cache_manager.get(enriched_key)
+                    if (
+                        getattr(self, "_enable_stage3_cache", True)
+                        and self._cache_manager is not None
+                        and enriched_key is not None
+                    )
+                    else None
+                )
+                if isinstance(cached_enriched, dict):
+                    try:
+                        result = CodeUnderstandingResult.model_validate(
+                            cached_enriched
+                        )
+                    except Exception:
+                        logger.warning(
+                            "stage3_cache event=miss reason=invalid_cached_output "
+                            "project_id=%s",
+                            project_id,
+                        )
+                        cached_enriched = None
+                    else:
+                        logger.info(
+                            "stage3_cache event=hit reuse=true artifact=enriched "
+                            "project_id=%s",
+                            project_id,
+                        )
+                if not isinstance(cached_enriched, dict):
+                    logger.info(
+                        "stage3_cache event=miss reuse=false artifact=enriched "
+                        "project_id=%s",
+                        project_id,
+                    )
+                    artifact_method = getattr(
+                        type(self._agent), "analyze_with_artifacts", None
+                    )
+                    if callable(artifact_method):
+                        provider_payload, result = artifact_method(
+                            self._agent,
+                            context,
+                            max_file_characters=self._max_file_characters,
+                            max_total_characters=self._max_total_characters,
+                        )
+                    else:
+                        result = self._agent.analyze(
+                            context,
+                            max_file_characters=self._max_file_characters,
+                            max_total_characters=self._max_total_characters,
+                        )
+                        provider_payload = None
+                    if (
+                        getattr(self, "_enable_stage3_cache", True)
+                        and self._cache_manager is not None
+                        and content_hash is not None
+                    ):
+                        if provider_payload is not None:
+                            self._cache_manager.set(
+                                CacheKeyBuilder.provider_response(
+                                    project_id, content_hash
+                                ),
+                                provider_payload,
+                                ttl=getattr(self, "_stage3_provider_cache_ttl", int(CacheTTL.CODE_UNDERSTANDING_CACHE)),
+                            )
+                        self._cache_manager.set(
+                            CacheKeyBuilder.enriched_stage3(
+                                project_id, content_hash
+                            ),
+                            result.model_dump(mode="json"),
+                            ttl=getattr(self, "_stage3_enrichment_cache_ttl", int(CacheTTL.CODE_UNDERSTANDING_CACHE)),
+                        )
                 stage3_payload = result.model_dump(mode="json")
                 self._code_understanding_repository.save_stage3_result(run, stage3_payload)
                 self._dependency_repository.save_analysis_status(dependency_run_id, 3, "code_understanding", "completed")
+            logger.info(
+                "stage3_execution completed=true cache_enabled=%s "
+                "execution_seconds=%.3f project_id=%s",
+                getattr(self, "_enable_stage3_cache", True),
+                time.perf_counter() - stage3_started,
+                project_id,
+            )
 
             # ---- Stage 4: Test Generation ----
             test_gen_agent = self._test_generation_agent if include_pipeline else None
             stage4_output = None
             if test_gen_agent is not None:
+                current_stage = "stage_4"
                 if stage3_payload.get("test_generation") is not None:
                     logger.info("Skipping completed Stage 4.")
                     stage4_output = stage3_payload["test_generation"]
@@ -230,9 +364,26 @@ class CodeUnderstandingService:
 
             # ---- Stage 5 & 6: Test Verification & Quality Loop ----
             if include_pipeline and stage4_output is not None:
+                current_stage = "stage_5"
                 if stage3_payload.get("quality_optimization") is not None:
                     logger.info("Skipping completed Stage 5 & 6.")
+                    if stage3_payload.get("runtime_execution_plan") is None:
+                        current_stage = "runtime_preparation"
+                        optimized = QualityLoopResult.model_validate(
+                            stage3_payload["quality_optimization"]
+                        )
+                        stage3_payload["runtime_execution_plan"] = (
+                            self._prepare_runtime_execution_plan(
+                                optimized.optimized_test_suite,
+                                result.model_dump(mode="json"),
+                                project_id=project_id,
+                            )
+                        )
+                        self._code_understanding_repository.save_runtime_execution_plan(
+                            run, stage3_payload["runtime_execution_plan"]
+                        )
                 elif self._quality_loop_service is not None:
+                    current_stage = "stage_6"
                     logger.info("Continuing to Stage 5 & 6 (Quality Loop).")
                     self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "running")
                     self._dependency_repository.save_analysis_status(dependency_run_id, 6, "quality_optimization", "running")
@@ -261,6 +412,20 @@ class CodeUnderstandingService:
                     )
                     stage3_payload["quality_optimization"] = quality.model_dump(
                         mode="json"
+                    )
+                    self._code_understanding_repository.save_quality_optimization(
+                        run, stage3_payload["quality_optimization"]
+                    )
+                    current_stage = "runtime_preparation"
+                    stage3_payload["runtime_execution_plan"] = (
+                        self._prepare_runtime_execution_plan(
+                            quality.optimized_test_suite,
+                            result.model_dump(mode="json"),
+                            project_id=project_id,
+                        )
+                    )
+                    self._code_understanding_repository.save_runtime_execution_plan(
+                        run, stage3_payload["runtime_execution_plan"]
                     )
                     
                     self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "completed")
@@ -293,7 +458,11 @@ class CodeUnderstandingService:
                 run,
                 stage3_payload,
             )
-            if cache_key is not None and self._cache_manager is not None:
+            if (
+                getattr(self, "_enable_stage3_cache", True)
+                and cache_key is not None
+                and self._cache_manager is not None
+            ):
                 stored = self._cache_manager.set(
                     cache_key,
                     {
@@ -313,6 +482,7 @@ class CodeUnderstandingService:
             self._code_understanding_repository.fail(
                 run,
                 self._safe_error_message(error),
+                failed_stage=current_stage,
             )
             raise
 
@@ -339,7 +509,13 @@ class CodeUnderstandingService:
                 self._code_understanding_repository.save_test_generation(run, cached)
                 return cached
             logger.info("CACHE MISS stage=test-generation project_id=%s", project_id)
-        generation = self._test_generation_agent.generate(stage3_payload)
+        try:
+            generation = self._test_generation_agent.generate(stage3_payload)
+        except Exception as error:
+            self._code_understanding_repository.fail(
+                run, self._safe_error_message(error), failed_stage="stage_4"
+            )
+            raise
         self._code_understanding_repository.save_test_generation(run, generation)
         if (
             cache_key is not None
@@ -457,9 +633,15 @@ class CodeUnderstandingService:
                 self._code_understanding_repository.save_test_verification(run, cached)
                 return cached
             logger.info("CACHE MISS stage=verification project_id=%s", project_id)
-        verification = self._test_verification_agent.verify(
-            test_cases, stage3_payload, source_files
-        )
+        try:
+            verification = self._test_verification_agent.verify(
+                test_cases, stage3_payload, source_files
+            )
+        except Exception as error:
+            self._code_understanding_repository.fail(
+                run, self._safe_error_message(error), failed_stage="stage_5"
+            )
+            raise
         self._code_understanding_repository.save_test_verification(
             run,
             verification,
@@ -573,7 +755,20 @@ class CodeUnderstandingService:
                 "total_generated": len(test_cases),
                 "total_after_deduplication": len(test_cases),
             }
+            checkpoint_key = CacheKeyBuilder.quality_checkpoint(
+                project_id, code_understanding_run_id
+            )
             resume_state = (run.result or {}).get("quality_checkpoint")
+            if resume_state is None and getattr(self, "_cache_manager", None):
+                cached_checkpoint = self._cache_manager.get(checkpoint_key)
+                if (
+                    isinstance(cached_checkpoint, dict)
+                    and (
+                        "resume_point" in cached_checkpoint
+                        or "next_iteration" in cached_checkpoint
+                    )
+                ):
+                    resume_state = cached_checkpoint
             cache_manager = getattr(self, "_cache_manager", None)
             cache_key = (
                 self._quality_cache_key(
@@ -595,6 +790,11 @@ class CodeUnderstandingService:
                     self._code_understanding_repository.save_quality_optimization(
                         run, cached_optimization.model_dump(mode="json")
                     )
+                    operation = "RuntimePreparationService.prepare"
+                    self._persist_runtime_execution_plan(
+                        run, cached_optimization, stage3_payload,
+                        project_id=project_id,
+                    )
                     return cached_optimization
                 logger.info("CACHE MISS stage=quality project_id=%s", project_id)
             if resume_state:
@@ -615,6 +815,12 @@ class CodeUnderstandingService:
                 self._code_understanding_repository.save_quality_checkpoint(
                     run, payload
                 )
+                if getattr(self, "_cache_manager", None):
+                    self._cache_manager.set(
+                        checkpoint_key,
+                        payload,
+                        ttl=getattr(self, "_checkpoint_cache_ttl", int(CacheTTL.QUALITY_CACHE)),
+                    )
 
             operation = "QualityLoopService.run"
             optimized = self._quality_loop_service.run(
@@ -628,6 +834,10 @@ class CodeUnderstandingService:
             operation = "CodeUnderstandingRepository.save_quality_optimization"
             self._code_understanding_repository.save_quality_optimization(
                 run, optimized.model_dump(mode="json")
+            )
+            operation = "RuntimePreparationService.prepare"
+            self._persist_runtime_execution_plan(
+                run, optimized, stage3_payload, project_id=project_id
             )
             if (
                 cache_key is not None
@@ -650,6 +860,78 @@ class CodeUnderstandingService:
                 code_understanding_run_id,
             )
             raise
+        except Exception as error:
+            if "run" in locals():
+                failed_stage = (
+                    "runtime_preparation"
+                    if operation == "RuntimePreparationService.prepare"
+                    else "stage_6"
+                )
+                self._code_understanding_repository.fail(
+                    run,
+                    self._safe_error_message(error),
+                    failed_stage=failed_stage,
+                )
+            raise
+
+    def _persist_runtime_execution_plan(
+        self,
+        run: CodeUnderstandingRun,
+        optimization: QualityLoopResult,
+        stage3_payload: dict,
+        *,
+        project_id: uuid.UUID | None = None,
+    ) -> None:
+        optimization_payload = optimization.model_dump(mode="json")
+        plan = self._prepare_runtime_execution_plan(
+            optimization_payload.get("optimized_test_suite", []),
+            stage3_payload,
+            project_id=project_id,
+        )
+        self._code_understanding_repository.save_runtime_execution_plan(
+            run, plan
+        )
+
+    def _prepare_runtime_execution_plan(
+        self,
+        optimized_test_suite: list[TestCase | dict],
+        stage3_payload: dict,
+        *,
+        project_id: uuid.UUID | None = None,
+    ) -> dict:
+        cache_key = None
+        if project_id is not None and getattr(self, "_cache_manager", None):
+            serialized = json.dumps(
+                {
+                    "suite": [
+                        item.model_dump(mode="json")
+                        if hasattr(item, "model_dump") else item
+                        for item in optimized_test_suite
+                    ],
+                    "stage3": stage3_payload,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            cache_key = CacheKeyBuilder.runtime_preparation(
+                project_id, hashlib.sha256(serialized).hexdigest()
+            )
+            cached = self._cache_manager.get(cache_key)
+            if isinstance(cached, dict):
+                return cached
+        service = getattr(
+            self, "_runtime_preparation_service", None
+        ) or RuntimePreparationService()
+        plan = service.prepare(
+            optimized_test_suite, stage3_payload
+        ).model_dump(mode="json")
+        if cache_key is not None:
+            self._cache_manager.set(
+                cache_key, plan,
+                ttl=getattr(self, "_runtime_preparation_cache_ttl", int(CacheTTL.QUALITY_CACHE)),
+            )
+        return plan
 
     def _quality_cache_key(
         self,
@@ -767,7 +1049,9 @@ class CodeUnderstandingService:
         dependency_run = (
             self._dependency_repository.get_latest_completed_by_project_id(project_id)
         )
-        understanding_run = self.get_latest_run(project_id)
+        understanding_run = (
+            self._code_understanding_repository.get_latest_by_project_id(project_id)
+        )
         result = dict(understanding_run.result or {}) if understanding_run else {}
         return {
             "project_id": project_id,
@@ -776,6 +1060,7 @@ class CodeUnderstandingService:
             "test_generation": result.get("test_generation"),
             "test_verification": result.get("test_verification"),
             "quality_optimization": result.get("quality_optimization"),
+            "runtime_execution_plan": result.get("runtime_execution_plan"),
         }
 
     def _resolve_source_directory(
@@ -817,7 +1102,9 @@ class CodeUnderstandingService:
     ) -> str:
         """Hash discovered source paths and complete file bytes deterministically."""
         digest = hashlib.sha256()
-        digest.update(b"code-understanding-content-v1\0")
+        # Version the content key when the provider contract/enrichment changes
+        # so Redis cannot serve artifacts produced by an older Stage 3 schema.
+        digest.update(b"code-understanding-content-v2-semantic-only\0")
         for discovered_file in sorted(discovered_files, key=lambda item: item.path):
             try:
                 file_path = self._storage_service.resolve_project_path(

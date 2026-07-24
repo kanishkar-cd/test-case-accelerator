@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.schemas.runtime_preparation import RuntimeExecutionTarget
 from app.schemas.test_case import TestCase
 from app.services.runtime.pytest_runner import PytestRunner
 from app.services.runtime.report_generator import ReportGenerator
@@ -34,8 +35,10 @@ class ExecutionManager:
         self._reporter = reporter
 
     def execute(
-        self, *, source_directory: Path, test_cases: list[TestCase],
+        self, *, source_directory: Path,
+        test_cases: list[TestCase | RuntimeExecutionTarget],
         base_url: str, timeout_seconds: int,
+        preparation_failures: list[dict[str, Any]] | None = None,
     ) -> ExecutionOutcome:
         if not source_directory.is_dir():
             raise FileNotFoundError("Project source directory does not exist")
@@ -45,7 +48,8 @@ class ExecutionManager:
             build = self._builder.build(
                 test_cases, workspace=workspace, base_url=base_url
             )
-            results = list(build.not_executable)
+            results = list(preparation_failures or [])
+            results.extend(build.not_executable)
             if build.test_file is not None:
                 pytest_result = self._runner.run(
                     build.test_file, timeout_seconds=timeout_seconds

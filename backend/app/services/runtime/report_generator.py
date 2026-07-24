@@ -16,4 +16,11 @@ class ReportGenerator:
         total = len(results)
         counts["total"] = total
         counts["pass_rate"] = round(counts["passed"] / total * 100, 2) if total else 0.0
+        preparation_failures = sum(
+            isinstance(result.get("expected_result"), dict)
+            and result["expected_result"].get("source") == "Runtime Preparation"
+            for result in results
+        )
+        if preparation_failures:
+            counts["runtime_preparation_failures"] = preparation_failures
         return counts

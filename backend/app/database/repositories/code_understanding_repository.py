@@ -99,6 +99,20 @@ class CodeUnderstandingRepository:
         )
         return self._session.scalar(statement)
 
+    def get_latest_by_project_id(
+        self, project_id: uuid.UUID
+    ) -> CodeUnderstandingRun | None:
+        statement = (
+            select(CodeUnderstandingRun)
+            .where(CodeUnderstandingRun.project_id == project_id)
+            .order_by(
+                CodeUnderstandingRun.created_at.desc(),
+                CodeUnderstandingRun.id.desc(),
+            )
+            .limit(1)
+        )
+        return self._session.scalar(statement)
+
     def mark_running(
         self,
         run: CodeUnderstandingRun,
@@ -108,6 +122,47 @@ class CodeUnderstandingRepository:
         run.finished_at = None
         run.error_message = None
         self._commit_and_refresh(run)
+        return run
+
+    def prepare_retry(self, run: CodeUnderstandingRun) -> CodeUnderstandingRun:
+        """Increment retry metadata while retaining every completed artifact."""
+        result = dict(run.result or {})
+        invalidated = {
+            "stage_4": (
+                "test_generation", "test_verification",
+                "quality_evaluation", "quality_optimization",
+                "quality_checkpoint", "runtime_execution_plan",
+            ),
+            "stage_5": (
+                "test_verification", "quality_evaluation",
+                "quality_optimization", "quality_checkpoint",
+                "runtime_execution_plan",
+            ),
+            "stage_6": (
+                "quality_evaluation", "quality_optimization",
+                "runtime_execution_plan",
+            ),
+            "runtime_preparation": ("runtime_execution_plan",),
+        }
+        if run.failed_stage == "stage_3" and run.last_successful_stage is None:
+            result = {}
+        else:
+            for key in invalidated.get(run.failed_stage or "", ()):
+                result.pop(key, None)
+        run.result = result or None
+        run.retry_count += 1
+        run.status = CodeUnderstandingStatus.RUNNING
+        run.started_at = datetime.now(UTC)
+        run.finished_at = None
+        run.error_message = None
+        self._commit_and_refresh(run, method="prepare_retry")
+        return run
+
+    def mark_stage_completed(
+        self, run: CodeUnderstandingRun, stage: str
+    ) -> CodeUnderstandingRun:
+        run.last_successful_stage = stage
+        self._commit_and_refresh(run, method="mark_stage_completed")
         return run
 
     def complete(
@@ -140,6 +195,7 @@ class CodeUnderstandingRepository:
         if optimization.get("processing_status") != "partial_success":
             result.pop("quality_checkpoint", None)
         run.result = result
+        run.last_successful_stage = "stage_6"
         self._commit_and_refresh(run, method="save_quality_optimization")
         return run
 
@@ -157,6 +213,19 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run, method="save_quality_checkpoint")
         return run
 
+    def save_runtime_execution_plan(
+        self,
+        run: CodeUnderstandingRun,
+        runtime_execution_plan: dict[str, Any],
+    ) -> CodeUnderstandingRun:
+        """Persist Runtime Preparation without replacing Stage 3-6 artifacts."""
+        result = dict(run.result or {})
+        result["runtime_execution_plan"] = runtime_execution_plan
+        run.result = result
+        run.last_successful_stage = "runtime_preparation"
+        self._commit_and_refresh(run, method="save_runtime_execution_plan")
+        return run
+
     def save_test_generation(
         self,
         run: CodeUnderstandingRun,
@@ -172,6 +241,7 @@ class CodeUnderstandingRepository:
         ):
             result.pop(key, None)
         run.result = result
+        run.last_successful_stage = "stage_4"
         self._commit_and_refresh(run, method="save_test_generation")
         return run
 
@@ -186,6 +256,7 @@ class CodeUnderstandingRepository:
         result.pop("quality_evaluation", None)
         result.pop("quality_optimization", None)
         run.result = result
+        run.last_successful_stage = "stage_5"
         self._commit_and_refresh(run, method="save_test_verification")
         return run
 
@@ -195,6 +266,7 @@ class CodeUnderstandingRepository:
         result: dict[str, Any],
     ) -> CodeUnderstandingRun:
         run.result = result
+        run.last_successful_stage = "stage_3"
         self._commit_and_refresh(run, method="save_stage3_result")
         return run
 
@@ -202,11 +274,15 @@ class CodeUnderstandingRepository:
         self,
         run: CodeUnderstandingRun,
         error_message: str,
+        *,
+        failed_stage: str | None = None,
     ) -> CodeUnderstandingRun:
         run.status = CodeUnderstandingStatus.FAILED
         # Retain run.result to support resume capability
         run.finished_at = datetime.now(UTC)
         run.error_message = error_message
+        run.failure_reason = error_message
+        run.failed_stage = failed_stage
         self._commit_and_refresh(run)
         return run
 

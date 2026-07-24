@@ -67,3 +67,63 @@ def test_upload_then_runtime_validation_persists_and_reports(client, project_fac
     assert reported.json()["results"][0]["runtime_status"] == "Passed"
     service.run.assert_called_once()
     service.get_report.assert_called_once_with(run_id)
+
+
+def test_runtime_validation_report_preserves_preparation_failures(
+    client, project_factory,
+) -> None:
+    project = project_factory()
+    now = datetime.now(UTC)
+    run_id, source_id = uuid.uuid4(), uuid.uuid4()
+    summary = {
+        "passed": 1, "failed": 0, "skipped": 0, "not_executable": 1,
+        "runtime_preparation_failures": 1, "total": 2, "pass_rate": 50,
+    }
+    run = Mock(
+        id=run_id, project_id=project.id, source_stage_run_id=source_id,
+        status=RuntimeValidationStatus.COMPLETED, execution_mode="managed",
+        base_url="http://127.0.0.1:8000", duration_ms=10,
+        summary=summary, error_message=None, created_at=now,
+        started_at=now, finished_at=now,
+    )
+    report = RuntimeValidationReport(
+        run_id=run_id, project_id=project.id,
+        source_stage_run_id=source_id, status="completed",
+        summary=summary, pass_rate=50, duration_ms=10,
+        failed_tests=[], skipped_tests=["TC-SKIP"], results=[
+            {
+                "test_case_id": "TC-RUN", "runtime_status": "Passed",
+                "expected_result": {"status_code": 200},
+                "actual_result": {"status_code": 200},
+                "execution_time_ms": 2,
+            },
+            {
+                "test_case_id": "TC-SKIP",
+                "runtime_status": "NotExecutable",
+                "expected_result": {
+                    "source": "Runtime Preparation",
+                    "issues": [{
+                        "code": "route_unresolved",
+                        "message": "No route",
+                    }],
+                },
+                "actual_result": None,
+                "assertion_failure": "No route",
+                "execution_time_ms": 0,
+            },
+        ],
+    )
+    service = Mock()
+    service.get_report.return_value = report
+    app.dependency_overrides[get_runtime_validation_service] = lambda: service
+
+    response = client.get(f"/runtime-validations/{run_id}/report")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["summary"]["runtime_preparation_failures"] == 1
+    assert payload["results"][1]["expected_result"]["source"] == (
+        "Runtime Preparation"
+    )
+    assert payload["failed_tests"] == []
+    assert payload["skipped_tests"] == ["TC-SKIP"]

@@ -36,6 +36,7 @@ export const api = {
   verify: (projectId: string, runId: string, tests: TestGeneration['generated_test_cases']) => request<VerificationResult>(`/projects/${projectId}/verify-test-cases`, json({ code_understanding_run_id: runId, test_cases: tests })),
   latestVerification: (projectId: string) => request<VerificationResult>(`/projects/${projectId}/verification-results/latest`),
   pipelineState: (projectId: string) => request<PipelineState>(`/projects/${projectId}/pipeline-state`),
+  retryPipeline: (runId: string) => request<UnderstandingResponse>(`/pipeline/${runId}/retry`, { method: 'POST' }),
   optimize: (projectId: string, runId: string, tests: TestGeneration['generated_test_cases'], verification: VerificationResult) => request<QualityLoop>(`/projects/${projectId}/optimize-test-quality`, json({ code_understanding_run_id: runId, test_cases: tests, verification })),
   startRuntimeValidation: (projectId: string, runId: string, baseUrl: string) => request<RuntimeValidationRun>(`/projects/${projectId}/runtime-validation`, json({ code_understanding_run_id: runId, base_url: baseUrl })),
   runtimeValidation: (runId: string) => request<RuntimeValidationRun>(`/runtime-validations/${runId}`),

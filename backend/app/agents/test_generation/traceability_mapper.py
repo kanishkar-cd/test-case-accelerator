@@ -35,6 +35,11 @@ STOP_WORDS = {
 class TraceabilityMapper:
     """Attach relevant, structured Stage 3 references without changing TestCase."""
 
+    def __init__(self, confidence_threshold: float = 0.6) -> None:
+        if not 0 <= confidence_threshold <= 1:
+            raise ValueError("confidence_threshold must be between 0 and 1")
+        self._confidence_threshold = confidence_threshold
+
     def map(
         self,
         test_cases: list[TestCase],
@@ -54,6 +59,7 @@ class TraceabilityMapper:
         analyzed_files = self._matches(tokens, stage3.get("analyzed_files", []))
 
         trace = dict(case.traceability or {})
+        explicit_trace = dict(trace)
         trace["api_routes"] = self._merge_items(
             trace.get("api_routes"),
             [self._endpoint_reference(item) for item in endpoints],
@@ -71,31 +77,151 @@ class TraceabilityMapper:
         trace["source_files"] = self._unique(files)
         trace["symbols"] = self._unique(symbols)
 
-        # Singular aliases preserve Stage 5's existing deterministic contract.
-        primary_endpoint = endpoints[0] if endpoints else None
-        primary_target = targets[0] if targets else None
-        if primary_endpoint:
-            self._set_missing(trace, "route", primary_endpoint.get("route"))
-            self._set_missing(trace, "method", primary_endpoint.get("method"))
-            self._set_missing(trace, "file", primary_endpoint.get("file"))
-            self._set_missing(trace, "symbol", primary_endpoint.get("handler"))
+        # Singular aliases are assigned only from explicit or confident evidence.
+        self._remove_invalid_primary(trace, stage3)
+        primary = self._primary_match(case_text, explicit_trace, stage3)
+        endpoint_primary = (
+            primary
+            if primary and primary.get("route")
+            else self._primary_match(
+                case_text,
+                explicit_trace,
+                {"api_endpoints": stage3.get("api_endpoints", [])},
+            )
+        )
+        if primary:
+            self._set_missing(trace, "file", primary.get("file") or primary.get("path"))
             self._set_missing(
-                trace, "request_model", primary_endpoint.get("request_type")
+                trace, "symbol", primary.get("symbol") or primary.get("handler")
+            )
+        if endpoint_primary:
+            self._set_missing(trace, "route", endpoint_primary.get("route"))
+            self._set_missing(trace, "method", endpoint_primary.get("method"))
+            self._set_missing(
+                trace, "request_model", endpoint_primary.get("request_type")
             )
             self._set_missing(
-                trace, "response_model", primary_endpoint.get("response_type")
+                trace, "response_model", endpoint_primary.get("response_type")
             )
-        elif primary_target:
-            self._set_missing(trace, "file", primary_target.get("file"))
-            self._set_missing(trace, "symbol", primary_target.get("symbol"))
-        elif trace["source_files"]:
-            self._set_missing(trace, "file", trace["source_files"][0])
-            if trace["symbols"]:
-                self._set_missing(trace, "symbol", trace["symbols"][0])
 
         # Remove only null aliases; collection keys are always present.
         trace = {key: value for key, value in trace.items() if value is not None}
         return case.model_copy(update={"traceability": trace})
+
+    def _primary_match(
+        self,
+        case_text: str,
+        trace: dict[str, Any],
+        stage3: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Choose a primary reference using explicit evidence before token score."""
+        targets = stage3.get("test_targets", [])
+        analyzed = stage3.get("analyzed_files", [])
+        endpoints = stage3.get("api_endpoints", [])
+
+        # 1. Explicit target symbol.
+        for target in targets:
+            symbol = target.get("symbol")
+            if symbol and (
+                self._contains_exact(case_text, symbol)
+                or trace.get("symbol") == symbol
+                or symbol in self._string_list(trace.get("symbols"))
+            ):
+                return target
+
+        # 2. Function signature.
+        for target in targets:
+            signature = target.get("signature")
+            if signature and (
+                signature.casefold() in case_text.casefold()
+                or self._confidence(case_text, signature)
+                > self._confidence_threshold
+            ):
+                return target
+
+        # 3. Analyzed file reference.
+        for item in analyzed:
+            path = item.get("path")
+            if path and (
+                self._contains_exact(case_text, path)
+                or trace.get("file") == path
+                or path in self._string_list(trace.get("source_files"))
+            ):
+                return item
+
+        # 4. API endpoint route or handler.
+        for endpoint in endpoints:
+            route = endpoint.get("route")
+            handler = endpoint.get("handler")
+            if (
+                route and route.casefold() in case_text.casefold()
+            ) or (
+                handler and self._contains_exact(case_text, handler)
+            ):
+                return endpoint
+
+        # 5. Highest-confidence token match, retaining source-order precedence.
+        candidates = [*targets, *analyzed, *endpoints]
+        scored = [
+            (self._confidence(case_text, self._flatten(item)), index, item)
+            for index, item in enumerate(candidates)
+        ]
+        if not scored:
+            return None
+        confidence, _, candidate = max(
+            scored, key=lambda item: (item[0], -item[1])
+        )
+        return (
+            candidate
+            if confidence > self._confidence_threshold
+            else None
+        )
+
+    @classmethod
+    def _confidence(cls, case_text: str, candidate_text: str) -> float:
+        case_tokens = cls._tokens(case_text)
+        candidate_tokens = cls._tokens(candidate_text)
+        if not case_tokens or not candidate_tokens:
+            return 0.0
+        return len(case_tokens & candidate_tokens) / len(candidate_tokens)
+
+    @staticmethod
+    def _contains_exact(text: str, value: str) -> bool:
+        return re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])",
+            text,
+            re.IGNORECASE,
+        ) is not None
+
+    @classmethod
+    def _remove_invalid_primary(
+        cls, trace: dict[str, Any], stage3: dict[str, Any]
+    ) -> None:
+        candidates = [
+            *stage3.get("test_targets", []),
+            *stage3.get("analyzed_files", []),
+            *stage3.get("api_endpoints", []),
+        ]
+        valid = {
+            "file": {
+                file_name
+                for item in candidates
+                for file_name in cls._files(item)
+            },
+            "symbol": {
+                symbol
+                for item in candidates
+                for symbol in cls._symbols(item)
+            },
+            "route": {
+                item.get("route")
+                for item in stage3.get("api_endpoints", [])
+                if item.get("route")
+            },
+        }
+        for key, allowed in valid.items():
+            if allowed and trace.get(key) not in allowed:
+                trace.pop(key, None)
 
     def _matches(
         self, tokens: set[str], candidates: list[dict[str, Any]]

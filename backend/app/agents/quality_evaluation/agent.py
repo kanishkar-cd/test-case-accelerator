@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from collections import Counter
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -20,6 +21,7 @@ from app.schemas.test_quality import (
 )
 from app.schemas.test_verification import TestVerificationResult, VerificationStatus
 from app.agents.test_generation.coverage_analyzer import CoverageAnalyzer
+from app.agents.test_generation.deduplicator import Deduplicator
 
 QUALITY_EVALUATION_PROMPT_VERSION = "1.0.0"
 QUALITY_EVALUATION_SYSTEM_PROMPT = (
@@ -204,29 +206,61 @@ class TestQualityEvaluationAgent:
         stage3: dict[str, Any],
     ) -> QualityEvaluation:
         total = len(cases)
-        statuses = {item.test_case_id: item.status for item in verification.results}
+        checks = {item.test_case_id: item for item in verification.results}
         correctness = self._percentage(
             sum(
-                1
-                if statuses.get(case.id) == VerificationStatus.VERIFIED
-                else 0.5
-                if statuses.get(case.id) == VerificationStatus.PARTIAL
-                else 0
+                self._proof_score(checks.get(case.id))
                 for case in cases
             ),
             total,
         )
         traceability = self._percentage(
-            sum(bool(case.traceability) for case in cases), total
+            sum(
+                self._traceability_score(case, checks.get(case.id))
+                for case in cases
+            ),
+            total,
         )
         coverage_analyzer = CoverageAnalyzer()
         coverage_summary = coverage_analyzer.analyze(cases, stage3)
         completeness = coverage_summary["completeness"]
-        keys = {
-            (" ".join(case.title.casefold().split()), tuple(case.steps))
-            for case in cases
-        }
-        duplicates = self._percentage(len(keys), total)
+        ids = Counter(case.id.casefold() for case in cases)
+        semantic_keys = [
+            Deduplicator._behavior_key(case) for case in cases
+        ]
+        unique_semantics = len({
+            key for key in semantic_keys if key[0]
+        }) + sum(not key[0] for key in semantic_keys)
+        unique_ids = sum(count == 1 for count in ids.values())
+        expectation_groups: dict[tuple[str, str, str], set[str]] = {}
+        for symbol, category, branch, expected in semantic_keys:
+            expectation_groups.setdefault(
+                (symbol, category, branch), set()
+            ).add(expected)
+        contradictions = sum(
+            max(0, len(expectations) - 1)
+            for expectations in expectation_groups.values()
+            if expectations
+        )
+        unsupported = sum(
+            any(
+                finding.status == VerificationStatus.FAILED
+                and finding.check in {
+                    "endpoint_behavior", "behavior_semantics",
+                    "endpoint_exists", "symbol_exists", "file_exists",
+                }
+                for finding in result.findings
+            )
+            for result in verification.results
+        )
+        duplicates = self._percentage(
+            max(
+                0,
+                min(unique_semantics, unique_ids)
+                - contradictions - unsupported,
+            ),
+            total,
+        )
         maintainability = self._percentage(
             sum(bool(case.title.strip()) and len(case.steps) <= 12 for case in cases),
             total,
@@ -303,6 +337,49 @@ class TestQualityEvaluationAgent:
     @staticmethod
     def _percentage(value: float, total: int) -> float:
         return round((value / total) * 100, 2) if total else 0.0
+
+    @staticmethod
+    def _proof_score(result) -> float:
+        if result is None or result.status == VerificationStatus.FAILED:
+            return 0.0
+        if result.status == VerificationStatus.PARTIAL:
+            return 0.5
+        deterministic = result.verification_path.value == "Rule-Based"
+        located = any(
+            item.symbol and item.line is not None for item in result.evidence
+        )
+        incorrect = any(
+            finding.status == VerificationStatus.FAILED
+            and finding.check in {
+                "file_exists", "symbol_exists", "endpoint_exists",
+                "symbol_file_alignment", "behavior_semantics",
+                "endpoint_behavior",
+            }
+            for finding in result.findings
+        )
+        if incorrect:
+            return 0.0
+        if deterministic and located:
+            return 1.0
+        return 0.85 if result.evidence else 0.6
+
+    @staticmethod
+    def _traceability_score(case: TestCase, result) -> float:
+        if not case.traceability:
+            return 0.0
+        if result is None:
+            return 0.5
+        incorrect = any(
+            finding.status == VerificationStatus.FAILED
+            and finding.check in {
+                "file_exists", "symbol_exists", "endpoint_exists",
+                "symbol_file_alignment",
+            }
+            for finding in result.findings
+        )
+        if incorrect:
+            return 0.0
+        return 1.0 if result.evidence else 0.5
 
     @staticmethod
     def _overall_score(dimensions: QualityDimensionScores) -> float:

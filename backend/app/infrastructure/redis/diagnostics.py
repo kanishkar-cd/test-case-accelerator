@@ -39,10 +39,12 @@ class RedisDiagnosticsService:
         memory_usage_bytes = None
         connected_clients = None
         evicted_keys = None
+        expired_keys = None
         if health.connected:
             memory_usage_bytes = self._info_value("memory", "used_memory")
             connected_clients = self._info_value("clients", "connected_clients")
             evicted_keys = self._info_value("stats", "evicted_keys")
+            expired_keys = self._info_value("stats", "expired_keys")
             if isinstance(evicted_keys, int):
                 self._metrics.set_overall_evictions(evicted_keys)
         statistics = self._metrics.snapshot()
@@ -53,6 +55,8 @@ class RedisDiagnosticsService:
                 "server_version": health.server_version,
                 "memory_usage_bytes": memory_usage_bytes,
                 "connected_clients": connected_clients,
+                "expired_entries": expired_keys,
+                "eviction_count": evicted_keys,
                 "error": health.error,
             },
             **statistics,

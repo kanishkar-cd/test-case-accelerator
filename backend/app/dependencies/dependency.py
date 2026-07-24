@@ -17,6 +17,7 @@ from app.services.dependency.dependency_graph import DependencyGraph
 from app.services.dependency.import_resolver import ImportResolver
 from app.services.dependency.metadata_service import MetadataService
 from app.services.dependency.project_traverser import ProjectTraverser
+from app.infrastructure.redis import CacheManager, get_cache_manager
 
 
 def get_dependency_repository(
@@ -34,6 +35,7 @@ def get_dependency_service(
     project_repository: ProjectRepositoryDependency,
     dependency_repository: DependencyRepositoryDependency,
     storage_service: StorageServiceDependency,
+    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
 ) -> DependencyService:
     return DependencyService(
         project_repository=project_repository,
@@ -49,6 +51,7 @@ def get_dependency_service(
         graph_builder=DependencyGraph(),
         backend_filter=BackendFilter(),
         metadata_service=MetadataService(),
+        cache_manager=cache_manager,
     )
 
 

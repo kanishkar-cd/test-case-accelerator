@@ -13,6 +13,7 @@ from app.agents.code_understanding.client import StructuredOutputClientError
 from app.agents.test_generation.test_generation_agent import TestGenerationError
 from app.agents.semantic_verification.agent import TestVerificationError
 from app.dependencies.code_understanding import CodeUnderstandingServiceDependency
+from app.dependencies.runtime_validation import RuntimeValidationServiceDependency
 from app.schemas.code_understanding import (
     CodeUnderstandingRequest,
     CodeUnderstandingResponse,
@@ -68,6 +69,25 @@ def run_pipeline(
 ) -> CodeUnderstandingResponse:
     run = _execute(lambda: service.run(project_id, request.dependency_run_id))
     return _run_response(run)
+
+
+@router.post(
+    "/pipeline/{run_id}/retry",
+    response_model=CodeUnderstandingResponse,
+    summary="Resume a failed pipeline from its first failed stage",
+)
+def retry_pipeline(
+    run_id: uuid.UUID,
+    service: CodeUnderstandingServiceDependency,
+    runtime_service: RuntimeValidationServiceDependency,
+) -> CodeUnderstandingResponse:
+    run = service.get_run(run_id)
+    if run is not None and run.failed_stage == "runtime_validation":
+        _execute(lambda: runtime_service.retry_pipeline(run_id))
+        run = service.get_run(run_id)
+        assert run is not None
+        return _run_response(run)
+    return _run_response(_execute(lambda: service.retry(run_id)))
 
 
 @router.post(
@@ -159,6 +179,7 @@ def get_latest_pipeline_state(
     state = _execute(lambda: service.get_latest_pipeline_state(project_id))
     dependency_run = state["dependency_run"]
     understanding_run = state["understanding_run"]
+    retry_metadata = _retry_metadata(understanding_run)
     return PipelineStateResponse(
         project_id=project_id,
         dependency=(
@@ -180,6 +201,16 @@ def get_latest_pipeline_state(
         generation=state["test_generation"],
         verification=state["test_verification"],
         quality=state["quality_optimization"],
+        runtime_preparation=state.get("runtime_execution_plan"),
+        failed_stage=retry_metadata["failed_stage"],
+        failure_reason=retry_metadata["failure_reason"],
+        retry_count=retry_metadata["retry_count"],
+        last_successful_stage=retry_metadata["last_successful_stage"],
+        resumed_stage=(
+            retry_metadata["failed_stage"]
+            if retry_metadata["retry_count"]
+            else None
+        ),
     )
 
 
@@ -228,11 +259,39 @@ def get_latest_verification_results(
 
 
 def _run_response(run) -> CodeUnderstandingResponse:
+    metadata = _retry_metadata(run)
     return CodeUnderstandingResponse(
         run_id=run.id,
         status=run.status,
         result=run.result,
+        **metadata,
     )
+
+
+def _retry_metadata(run) -> dict:
+    if run is None:
+        return {
+            "failed_stage": None,
+            "failure_reason": None,
+            "retry_count": 0,
+            "last_successful_stage": None,
+        }
+    failed_stage = getattr(run, "failed_stage", None)
+    failure_reason = getattr(run, "failure_reason", None)
+    retry_count = getattr(run, "retry_count", 0)
+    last_successful_stage = getattr(run, "last_successful_stage", None)
+    return {
+        "failed_stage": failed_stage if isinstance(failed_stage, str) else None,
+        "failure_reason": (
+            failure_reason if isinstance(failure_reason, str) else None
+        ),
+        "retry_count": retry_count if isinstance(retry_count, int) else 0,
+        "last_successful_stage": (
+            last_successful_stage
+            if isinstance(last_successful_stage, str)
+            else None
+        ),
+    }
 
 
 def _execute(operation: Callable[[], ResultT]) -> ResultT:
