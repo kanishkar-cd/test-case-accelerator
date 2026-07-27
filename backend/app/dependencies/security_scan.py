@@ -41,6 +41,8 @@ def get_security_scan_service(
         SemgrepRunner(
             executable=settings.semgrep_executable,
             config=settings.semgrep_config,
+            explicit_config=settings.semgrep_explicit_config,
+            metrics_enabled=settings.semgrep_metrics_enabled,
             timeout_seconds=settings.semgrep_timeout_seconds,
         ),
     )

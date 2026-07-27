@@ -26,10 +26,19 @@ export interface SecurityFinding {
   id: string; rule_id: string; severity: string; cwe: string[]; owasp: string[]
   file: string; line: number; message: string; metadata: Record<string, unknown>
 }
+export interface SecurityScanDiagnostic {
+  level: string; category: string; type: string; message: string; path: string | null
+}
 export interface SecurityScan {
   run_id: string; project_id: string; status: string
   progress_percent: number
-  summary: { total_findings: number; by_severity: Record<string, number>; files_scanned: number; errors: number; engine: string; duration_ms?: number | null } | null
+  summary: {
+    total_findings: number; by_severity: Record<string, number>; files_scanned: number
+    errors: number; warnings: number; informational: number; parser_errors: number
+    unsupported_files: number; skipped_files: number; skipped_by_reason: Record<string, number>
+    diagnostics: SecurityScanDiagnostic[]; engine: string; engine_version?: string | null
+    duration_ms?: number | null
+  } | null
   error_message: string | null; retry_count: number
   created_at: string; started_at: string | null; finished_at: string | null
   findings: SecurityFinding[]

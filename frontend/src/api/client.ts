@@ -6,6 +6,14 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
+export function securityScanErrorMessage(reason: unknown): string {
+  const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'Security scan could not be completed'
+  if (/did not return (?:valid )?json|malformed json/i.test(message)) {
+    return `${message}. Verify that SEMGREP_CONFIG is an explicit ruleset such as p/default or a valid local rules file/directory; auto requires registry access and metrics.`
+  }
+  return message
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, init)
   if (!response.ok) {

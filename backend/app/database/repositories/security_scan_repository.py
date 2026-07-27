@@ -25,6 +25,13 @@ class SecurityScanRepository:
     def get_by_id(self, run_id: uuid.UUID) -> SecurityScanRun | None:
         return self._session.get(SecurityScanRun, run_id)
 
+    def get_by_id_for_update(self, run_id: uuid.UUID) -> SecurityScanRun | None:
+        return self._session.scalar(
+            select(SecurityScanRun)
+            .where(SecurityScanRun.id == run_id)
+            .with_for_update()
+        )
+
     def get_latest_by_project_id(
         self, project_id: uuid.UUID
     ) -> SecurityScanRun | None:
@@ -59,9 +66,16 @@ class SecurityScanRepository:
         run.finished_at = datetime.now(UTC)
         self._commit(run)
 
-    def fail(self, run: SecurityScanRun, message: str) -> None:
+    def fail(
+        self,
+        run: SecurityScanRun,
+        message: str,
+        *,
+        summary: dict | None = None,
+    ) -> None:
         run.status = "failed"
-        run.error_message = message
+        run.error_message = message[:2_000]
+        run.summary = summary
         run.finished_at = datetime.now(UTC)
         self._commit(run)
 

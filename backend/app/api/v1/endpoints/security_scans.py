@@ -5,7 +5,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.dependencies.security_scan import SecurityScanServiceDependency
 from app.schemas.security_scan import SecurityScanResponse
-from app.services.security_scan import SecurityScanError
+from app.services.security_scan import (
+    SecurityScanError,
+    SecurityScanRetryError,
+    SecurityScanRunNotFoundError,
+)
 
 router = APIRouter(tags=["security scans"])
 
@@ -15,7 +19,7 @@ def _progress(status_value: str) -> int:
         "pending": 0,
         "running": 50,
         "completed": 100,
-        "failed": 100,
+        "failed": 50,
     }.get(status_value, 0)
 
 
@@ -87,5 +91,17 @@ def retry_scan(
 ) -> SecurityScanResponse:
     try:
         return _response(service.retry(run_id))
-    except SecurityScanError as error:
+    except SecurityScanRunNotFoundError as error:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
+    except SecurityScanRetryError as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+    except SecurityScanError as error:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(error)) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Database operation failed"
+        ) from error
+    except OSError as error:
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Security scan failed"
+        ) from error

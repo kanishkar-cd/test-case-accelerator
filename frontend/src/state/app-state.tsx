@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { api } from '../api/client'
+import { api, securityScanErrorMessage } from '../api/client'
 import type { DependencyRun, Project, QualityLoop, SecurityScan, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState } from '../api/types'
 
 export interface Artifacts {
@@ -45,7 +45,7 @@ interface AppState {
   artifactsLoading: boolean
   activities: Activity[]; record: (label: string, detail: string) => void
   uploadMode: UploadMode | null; openUpload: (mode: UploadMode) => void; closeUpload: () => void
-  jobs: Record<string, PipelineJob>; startSecurityScan: (project: Project) => void; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
+  jobs: Record<string, PipelineJob>; startSecurityScan: (project: Project) => void; retrySecurityScan: (project: Project) => void; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
 }
 
 function reconstructJobFromState(projectId: string, projectName: string, state: PipelineState): PipelineJob | null {
@@ -79,7 +79,7 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
       at: new Date(),
       status: scanFailed ? 'failed' : scanDone ? 'complete' : 'active',
     })
-    if (scanFailed) { status = 'failed'; progress = 25; stage = 'Analysis stopped'; error = state.security_scan.error_message ?? 'Security scan failed' }
+    if (scanFailed) { status = 'failed'; progress = 50; stage = 'Analysis stopped'; error = state.security_scan.error_message ?? 'Security scan failed' }
     else if (scanDone && !state.dependency) { status = 'complete'; progress = 100; stage = 'Security scan complete' }
   }
 
@@ -271,7 +271,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }))
   }
 
-  const startSecurityScan = (project: Project) => {
+  const executeSecurityScan = (
+    project: Project,
+    operation: () => Promise<SecurityScan>,
+    retryAttempt = 0,
+  ) => {
     const projectId = project.id
     setActiveProjectId(projectId)
     setJobs((current) => ({
@@ -284,6 +288,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         status: 'running',
         estimatedTime: 'About 1–2 min',
         iteration: 0,
+        retryAttempt,
         kind: 'security_scan',
         completionPath: `/security-report/${projectId}`,
         timeline: [{
@@ -300,18 +305,43 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void (async () => {
       try {
         updateJob(projectId, { progress: 50 })
-        const securityScan = await api.securityScan(projectId)
+        let securityScan = await operation()
+        for (let attempt = 0; securityScan.status === 'running' && attempt < 360; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000))
+          securityScan = await api.latestSecurityScan(projectId)
+        }
         setProjectArtifacts(projectId, { securityScan })
+        if (securityScan.status !== 'completed') {
+          throw new Error(securityScan.error_message ?? 'Security scan did not complete')
+        }
         addJobActivity(projectId, 'Security scan complete', `${securityScan.summary?.total_findings ?? 0} findings detected by Semgrep.`)
         updateJob(projectId, { stage: 'Security scan complete', progress: 100, status: 'complete', estimatedTime: 'Complete' })
         record('Security scan completed', `${project.name}: ${securityScan.summary?.total_findings ?? 0} findings`)
       } catch (reason) {
-        const message = reason instanceof Error ? reason.message : 'Security scan could not be completed'
+        const message = securityScanErrorMessage(reason)
+        const failedScan = await api.latestSecurityScan(projectId).catch(() => undefined)
+        if (failedScan) setProjectArtifacts(projectId, { securityScan: failedScan })
         addJobActivity(projectId, 'Security scan failed', message, 'failed')
         updateJob(projectId, { stage: 'Security scan stopped', status: 'failed', error: message })
         record('Security scan failed', `${project.name}: ${message}`)
       }
     })()
+  }
+
+  const startSecurityScan = (project: Project) => {
+    if (jobs[project.id]?.status === 'running') return
+    executeSecurityScan(project, () => api.securityScan(project.id))
+  }
+
+  const retrySecurityScan = (project: Project) => {
+    if (jobs[project.id]?.status === 'running') return
+    const scan = artifactsByProject[project.id]?.securityScan
+    if (!scan || scan.status !== 'failed') return
+    executeSecurityScan(
+      project,
+      () => api.retrySecurityScan(scan.run_id),
+      scan.retry_count + 1,
+    )
   }
 
   const startPipeline = (project: Project) => {
@@ -571,7 +601,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const value = useMemo(() => ({
     projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading,
     activities, record, uploadMode, openUpload: setUploadMode,
-    closeUpload: () => setUploadMode(null), jobs, startSecurityScan, startPipeline, resumePipeline,
+    closeUpload: () => setUploadMode(null), jobs, startSecurityScan, retrySecurityScan, startPipeline, resumePipeline,
   }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs, resumePipeline])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }

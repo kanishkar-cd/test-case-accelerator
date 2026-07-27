@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clock3, Code2, Download, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
-import { api } from '../api/client'
+import { api, securityScanErrorMessage } from '../api/client'
 import type { TestCase } from '../api/types'
 import { Badge, Button, Empty, ErrorNotice, Loading, MetricCard, PageHeader, Section } from '../components/ui'
 import { useAppState } from '../state/app-state'
@@ -57,7 +57,7 @@ export function Dashboard() {
         <button className="source-action" onClick={() => state.openUpload('github')}><span><GitBranch size={24} /></span><div><strong>Import from GitHub</strong><small>Analyze a public repository</small></div><ArrowRight size={20} /></button>
       </div>
       <div className="landing-assurance"><CheckCircle2 size={16} /><span>Automatic verification</span><CheckCircle2 size={16} /><span>Quality-driven regeneration</span><CheckCircle2 size={16} /><span>Saved results</span></div>
-      {state.projects.length > 0 && <div className="recent-projects"><div className="recent-heading"><span>Recent projects</span><small>Select a project to reopen its saved workspace</small></div><div className="recent-project-grid">{state.projects.slice(0, 3).map((project) => <button key={project.id} onClick={() => { state.setActiveProjectId(project.id); navigate('/test-cases') }}><span className="recent-project-icon">{project.source_type === 'GITHUB' ? <GitBranch size={18} /> : <FileArchive size={18} />}</span><div><strong>{project.name}</strong><small>{new Date(project.updated_at).toLocaleDateString()}</small></div><Badge tone={tone(project.status)}>{project.status}</Badge></button>)}</div></div>}
+      {state.projects.length > 0 && <div className="recent-projects"><div className="recent-heading"><span>Recent projects</span><small>Select a project to reopen its saved workspace</small></div><div className="recent-project-grid">{state.projects.slice(0, 3).map((project) => <button key={project.id} onClick={() => { state.setActiveProjectId(project.id); navigate(`/security-report/${project.id}`) }}><span className="recent-project-icon">{project.source_type === 'GITHUB' ? <GitBranch size={18} /> : <FileArchive size={18} />}</span><div><strong>{project.name}</strong><small>{new Date(project.updated_at).toLocaleDateString()}</small></div><Badge tone={tone(project.status)}>{project.status}</Badge></button>)}</div></div>}
     </div>
   </div>
 }
@@ -70,7 +70,7 @@ export function Projects() {
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const filtered = state.projects.filter((project) => project.name.toLowerCase().includes(query.toLowerCase()))
-  const selectProject = (id: string) => { state.setActiveProjectId(id); navigate('/test-cases') }
+  const selectProject = (id: string) => { state.setActiveProjectId(id); navigate(`/security-report/${id}`) }
   const projectToDelete = state.projects.find((project) => project.id === pendingDelete)
   const confirmDelete = async () => {
     if (!pendingDelete) return
@@ -95,7 +95,7 @@ export function ProjectRedirect() {
   const { id = '' } = useParams()
   const state = useAppState()
   useEffect(() => { if (id) state.setActiveProjectId(id) }, [id])
-  return <Navigate to="/test-cases" replace />
+  return <Navigate to={`/security-report/${id}`} replace />
 }
 
 export function ProcessingPage() {
@@ -123,7 +123,7 @@ export function ProcessingPage() {
           onClick={() => {
             const project = state.projects.find((p) => p.id === id)
             if (project) {
-              if (job.kind === 'security_scan') state.startSecurityScan(project)
+              if (job.kind === 'security_scan') state.retrySecurityScan(project)
               else state.resumePipeline(project)
             }
           }}
@@ -177,7 +177,14 @@ export function SecurityReportPage() {
     state.startPipeline(project)
     navigate(`/processing/${project.id}`)
   }
+  useEffect(() => {
+    if (!id || state.activeProjectId !== id) return
+    void api.latestSecurityScan(id)
+      .then((latest) => state.setArtifacts((current) => ({ ...current, securityScan: latest })))
+      .catch(() => undefined)
+  }, [id, state.activeProjectId])
 
+  if (state.activeProjectId !== id) return <div className="page"><PageHeader title="Security Report" subtitle="Loading the selected project." /><Loading /></div>
   if (state.artifactsLoading && !scan) return <div className="page"><PageHeader title="Security Report" subtitle="Loading the latest Semgrep scan." /><Loading /></div>
   if (!scan) return <div className="page"><PageHeader title="Security Report" subtitle="Review security findings before test generation." /><Empty title="No security scan found" detail="Run a security scan for this project before continuing." action={<Button onClick={() => navigate('/projects')}>Back to projects</Button>} /></div>
 
@@ -185,7 +192,7 @@ export function SecurityReportPage() {
     <PageHeader
       title="Security Report"
       subtitle={project ? `Semgrep findings for ${project.name}.` : 'Semgrep scan results.'}
-      action={<div className="header-actions"><Button variant="secondary" onClick={() => download(`${project?.name ?? 'project'}-security-scan`, scan)}><Download size={16} /> Download JSON</Button><Button disabled={scan.status !== 'completed'} onClick={proceed}>Proceed to Test Case Generation <ArrowRight size={16} /></Button></div>}
+      action={<div className="header-actions"><Button variant="secondary" onClick={() => download(`${project?.name ?? 'project'}-security-scan`, scan)}><Download size={16} /> Download JSON</Button>{scan.status === 'failed' && project && <Button variant="secondary" onClick={() => { state.retrySecurityScan(project); navigate(`/processing/${project.id}`) }}>Retry Security Scan</Button>}<Button disabled={scan.status !== 'completed'} onClick={proceed}>Proceed to Test Case Generation <ArrowRight size={16} /></Button></div>}
     />
     <div className="metrics">
       <MetricCard icon={ShieldCheck} title="Scan status" value={<Badge tone={tone(scan.status)}>{scan.status}</Badge>} helper={`Progress ${scan.progress_percent}%`} />
@@ -193,6 +200,11 @@ export function SecurityReportPage() {
       <MetricCard icon={FileArchive} title="Files scanned" value={summary?.files_scanned ?? 0} helper={`${summary?.errors ?? 0} scanner errors`} />
       <MetricCard icon={CircleAlert} title="Findings" value={summary?.total_findings ?? scan.findings.length} helper="Total detected issues" />
     </div>
+    {scan.error_message && <ErrorNotice message={securityScanErrorMessage(scan.error_message)} />}
+    <Section title="Scanner diagnostics" description="Parser issues, unsupported targets, warnings, and genuine scanner failures reported by Semgrep.">
+      <div className="security-severity-grid"><div><span>Scanner failures</span><strong>{summary?.errors ?? 0}</strong></div><div><span>Parser issues</span><strong>{summary?.parser_errors ?? 0}</strong></div><div><span>Warnings</span><strong>{summary?.warnings ?? 0}</strong></div><div><span>Informational</span><strong>{summary?.informational ?? 0}</strong></div><div><span>Unsupported</span><strong>{summary?.unsupported_files ?? 0}</strong></div><div><span>Expected skips</span><strong>{summary?.skipped_files ?? 0}</strong></div></div>
+      {summary?.diagnostics.length ? <div className="insight-card-list">{summary.diagnostics.map((diagnostic, index) => <div key={`${diagnostic.type}-${diagnostic.path}-${index}`}><CircleAlert size={17} /><div><strong>{diagnostic.level.toUpperCase()} · {diagnostic.type}</strong><small>{diagnostic.category.replaceAll('_', ' ')} · {diagnostic.message}</small>{diagnostic.path && <small>{diagnostic.path}</small>}</div></div>)}</div> : <div className="positive-insight"><ShieldCheck size={18} /><div><strong>No scanner diagnostics</strong><small>{summary?.skipped_files ? `${summary.skipped_files} expected exclusions were applied.` : 'Semgrep completed without parser errors, warnings, or scanner failures.'}</small></div></div>}
+    </Section>
     <Section title="Severity summary" description="Findings grouped by Semgrep severity.">
       {severities.length ? <div className="security-severity-grid">{severities.map(([severity, count]) => <div key={severity}><Badge tone={severityTone(severity)}>{severity}</Badge><strong>{count}</strong></div>)}</div> : <div className="positive-insight"><ShieldCheck size={18} /><div><strong>No security findings</strong><small>Semgrep returned no findings for this scan.</small></div></div>}
     </Section>

@@ -6,12 +6,28 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class SecurityScanDiagnostic(BaseModel):
+    level: str
+    category: str
+    type: str
+    message: str
+    path: str | None = None
+
+
 class SecurityScanSummary(BaseModel):
     total_findings: int = 0
     by_severity: dict[str, int] = Field(default_factory=dict)
     files_scanned: int = 0
     errors: int = 0
+    warnings: int = 0
+    informational: int = 0
+    parser_errors: int = 0
+    unsupported_files: int = 0
+    skipped_files: int = 0
+    skipped_by_reason: dict[str, int] = Field(default_factory=dict)
+    diagnostics: list[SecurityScanDiagnostic] = Field(default_factory=list)
     engine: str = "semgrep"
+    engine_version: str | None = None
     duration_ms: int | None = None
 
 

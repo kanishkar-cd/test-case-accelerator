@@ -8,6 +8,8 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
+from sqlalchemy.exc import IntegrityError
+
 from app.database.models.security_scan import SecurityScanRun
 from app.database.repositories.project_repository import ProjectRepository
 from app.database.repositories.security_scan_repository import SecurityScanRepository
@@ -24,24 +26,60 @@ DEFAULT_EXCLUDES = (
     "dist",
     "build",
 )
+PARSER_ERROR_TYPES = {
+    "astbuildererror",
+    "lexicalerror",
+    "otherparseerror",
+    "parseerror",
+    "partialparsing",
+    "syntaxerror",
+}
+UNSUPPORTED_ERROR_TYPES = {
+    "incompatiblerule",
+    "missingplugin",
+    "unknownlanguage",
+}
+SCANNER_FAILURE_SKIP_REASONS = {
+    "analysis_failed_parser_or_internal_error",
+    "insufficient_permissions",
+    "nonexistent_file",
+}
+UNSUPPORTED_SKIP_REASONS = {"wrong_language"}
 
 
 class SecurityScanError(RuntimeError):
-    """Raised when Semgrep cannot produce a valid JSON scan result."""
+    """Raised when Semgrep cannot produce a valid scan result."""
+
+    def __init__(self, message: str, *, payload: dict | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
+class SecurityScanRunNotFoundError(SecurityScanError):
+    """Raised when a security scan run does not exist."""
+
+
+class SecurityScanRetryError(SecurityScanError):
+    """Raised when a security scan run cannot be retried."""
 
 
 class SemgrepRunner:
     def __init__(
         self,
         executable: str = "semgrep",
-        config: str = "auto",
+        config: str = "p/default",
+        explicit_config: str | None = None,
+        metrics_enabled: bool = False,
         timeout_seconds: int = 300,
     ) -> None:
         self.executable = executable
         self.config = config
+        self.explicit_config = explicit_config
+        self.metrics_enabled = metrics_enabled
         self.timeout_seconds = timeout_seconds
 
     def scan(self, source_directory: Path) -> dict:
+        ruleset = self._resolve_ruleset()
         source_directory = source_directory.resolve()
         if not source_directory.is_dir():
             raise SecurityScanError(
@@ -51,14 +89,20 @@ class SemgrepRunner:
             self.executable,
             "scan",
             "--json",
+            "--verbose",
+            "--metrics",
+            "on" if self.metrics_enabled else "off",
             "--no-git-ignore",
+            "--semgrepignore-v2",
+            "--project-root",
+            str(source_directory),
             *(
                 argument
                 for pattern in DEFAULT_EXCLUDES
                 for argument in ("--exclude", pattern)
             ),
             "--config",
-            self.config,
+            ruleset,
             str(source_directory),
         ]
         try:
@@ -73,11 +117,34 @@ class SemgrepRunner:
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise SecurityScanError(f"Semgrep execution failed: {error}") from error
+
+        stdout = (completed.stdout or "").lstrip("\ufeff").strip()
+        stderr = (completed.stderr or "").strip()[:2_000]
+        if not stdout.startswith("{"):
+            detail = stderr or stdout[:2_000]
+            if completed.returncode != 0:
+                suffix = f": {detail}" if detail else ""
+                raise SecurityScanError(
+                    f"Semgrep failed before producing a JSON report{suffix}"
+                )
+            suffix = f": {detail}" if detail else ""
+            raise SecurityScanError(
+                f"Semgrep did not return a JSON report{suffix}"
+            )
         try:
-            payload = json.loads(completed.stdout)
+            payload = json.loads(stdout)
         except (json.JSONDecodeError, TypeError) as error:
-            raise SecurityScanError("Semgrep did not return valid JSON output") from error
-        if completed.returncode not in (0, 1):
+            detail = f": {stderr}" if stderr else ""
+            raise SecurityScanError(
+                f"Semgrep returned a malformed JSON report{detail}"
+            ) from error
+        if not isinstance(payload, dict):
+            raise SecurityScanError("Semgrep JSON output must be an object")
+        if not isinstance(payload.get("results", []), list):
+            raise SecurityScanError("Semgrep JSON results must be a list")
+        if not isinstance(payload.get("errors", []), list):
+            raise SecurityScanError("Semgrep JSON errors must be a list")
+        if completed.returncode != 0:
             errors = payload.get("errors") or []
             first_error = errors[0] if errors else None
             detail = (
@@ -86,11 +153,50 @@ class SemgrepRunner:
                 else str(first_error or "")
             )
             if not detail:
-                detail = (completed.stderr or "").strip()[:2_000]
+                detail = stderr
             if not detail:
                 detail = "unknown Semgrep error"
-            raise SecurityScanError(f"Semgrep scan failed: {detail}")
+            raise SecurityScanError(
+                f"Semgrep scan failed: {detail}", payload=payload
+            )
         return payload
+
+    def _resolve_ruleset(self) -> str:
+        configured = self.config.strip()
+        fallback = (self.explicit_config or "").strip()
+        if configured.lower() == "auto" and not self.metrics_enabled:
+            if fallback and fallback.lower() != "auto":
+                return self._validate_explicit_ruleset(fallback)
+            raise SecurityScanError(
+                "Semgrep configuration error: SEMGREP_CONFIG=auto cannot be used "
+                "while metrics are disabled. The auto ruleset requires Semgrep "
+                "registry access and metrics. Set SEMGREP_CONFIG to an explicit "
+                "ruleset such as p/default or a local rules file/directory, "
+                "or set SEMGREP_EXPLICIT_CONFIG as the fallback."
+            )
+        if not configured:
+            raise SecurityScanError(
+                "Semgrep configuration error: configure an explicit ruleset such "
+                "as p/default or a local rules file/directory."
+            )
+        return configured if configured.lower() == "auto" else self._validate_explicit_ruleset(configured)
+
+    @staticmethod
+    def _validate_explicit_ruleset(ruleset: str) -> str:
+        candidate = Path(ruleset).expanduser()
+        if candidate.exists():
+            return str(candidate.resolve())
+        is_path_like = (
+            candidate.is_absolute()
+            or ruleset.startswith((".", "/", "\\"))
+            or "\\" in ruleset
+            or candidate.suffix.lower() in {".yml", ".yaml", ".json"}
+        )
+        if is_path_like:
+            raise SecurityScanError(
+                f"Semgrep configuration error: local ruleset does not exist: {ruleset}"
+            )
+        return ruleset
 
 
 class SecurityScanService:
@@ -119,7 +225,18 @@ class SecurityScanService:
             run = previous
             self._repository.prepare_retry(run)
         else:
-            run = self._repository.create(project_id)
+            try:
+                run = self._repository.create(project_id)
+            except IntegrityError:
+                concurrent = self._repository.get_latest_by_project_id(project_id)
+                if concurrent is not None and concurrent.status == "running":
+                    logger.info(
+                        "Reusing concurrent security scan project_id=%s run_id=%s",
+                        project_id,
+                        concurrent.id,
+                    )
+                    return concurrent
+                raise
         started = time.monotonic()
         logger.info(
             "Security scan started project_id=%s run_id=%s retry_count=%s",
@@ -138,7 +255,12 @@ class SecurityScanService:
             self._repository.complete(
                 run,
                 findings,
-                self._summary(payload, findings, duration_ms=duration_ms),
+                self._summary(
+                    payload,
+                    findings,
+                    duration_ms=duration_ms,
+                    source_directory=source_directory,
+                ),
             )
             logger.info(
                 "Security scan completed project_id=%s run_id=%s findings=%s duration_ms=%s",
@@ -148,22 +270,38 @@ class SecurityScanService:
                 duration_ms,
             )
         except Exception as error:
-            self._repository.fail(run, str(error))
+            duration_ms = round((time.monotonic() - started) * 1000)
+            failure_payload = (
+                error.payload
+                if isinstance(error, SecurityScanError)
+                and error.payload is not None
+                else {}
+            )
+            failure_summary = self._summary(
+                failure_payload,
+                [],
+                duration_ms=duration_ms,
+                source_directory=locals().get("source_directory"),
+            )
+            failure_summary["errors"] = max(1, failure_summary["errors"])
+            self._repository.fail(run, str(error), summary=failure_summary)
             logger.exception(
                 "Security scan failed project_id=%s run_id=%s duration_ms=%s",
                 project_id,
                 run.id,
-                round((time.monotonic() - started) * 1000),
+                duration_ms,
             )
             raise
         return run
 
     def retry(self, run_id: uuid.UUID) -> SecurityScanRun:
-        run = self._repository.get_by_id(run_id)
+        run = self._repository.get_by_id_for_update(run_id)
         if run is None:
-            raise SecurityScanError("Security scan run not found")
+            raise SecurityScanRunNotFoundError("Security scan run not found")
         if run.status != "failed":
-            raise SecurityScanError("Only failed security scans can be retried")
+            raise SecurityScanRetryError(
+                "Only failed security scans can be retried"
+            )
         result = self.run(run.project_id, resume_failed=True)
         assert result is not None
         return result
@@ -180,14 +318,85 @@ class SecurityScanService:
             return []
         return [str(item) for item in value] if isinstance(value, list) else [str(value)]
 
+    @staticmethod
+    def _diagnostics(payload: dict) -> list[dict]:
+        diagnostics = []
+        for raw in payload.get("errors", []):
+            if not isinstance(raw, dict):
+                diagnostics.append(
+                    {
+                        "level": "error",
+                        "category": "scanner_failure",
+                        "type": "Unknown error",
+                        "message": str(raw),
+                        "path": None,
+                    }
+                )
+                continue
+            level = str(raw.get("level") or "error").lower()
+            error_type = str(raw.get("type") or "Unknown error")
+            normalized_type = "".join(
+                character
+                for character in error_type.lower()
+                if character.isalnum()
+            )
+            if normalized_type in PARSER_ERROR_TYPES:
+                category = "parser_error"
+            elif normalized_type in UNSUPPORTED_ERROR_TYPES:
+                category = "unsupported"
+            elif level == "error":
+                category = "scanner_failure"
+            elif level in {"warn", "warning"}:
+                category = "warning"
+            else:
+                category = "information"
+            diagnostics.append(
+                {
+                    "level": "warning" if level == "warn" else level,
+                    "category": category,
+                    "type": error_type,
+                    "message": str(
+                        raw.get("message")
+                        or raw.get("long_msg")
+                        or raw.get("short_msg")
+                        or error_type
+                    ),
+                    "path": (
+                        str(raw["path"]).replace("\\", "/")
+                        if raw.get("path")
+                        else None
+                    ),
+                }
+            )
+        return diagnostics
+
     def _findings(self, payload: dict, source_directory: Path) -> list[dict]:
         findings = []
         for result in payload.get("results", []):
             if not isinstance(result, dict):
-                continue
+                raise SecurityScanError("Semgrep returned an invalid finding")
+            rule_id = result.get("check_id")
+            result_path = result.get("path")
+            start = result.get("start")
+            if (
+                not isinstance(rule_id, str)
+                or not rule_id
+                or not isinstance(result_path, str)
+                or not result_path
+                or not isinstance(start, dict)
+                or not isinstance(start.get("line"), int)
+                or start["line"] < 1
+            ):
+                raise SecurityScanError(
+                    "Semgrep returned an incomplete finding"
+                )
             extra = result.get("extra") or {}
+            if not isinstance(extra, dict):
+                raise SecurityScanError("Semgrep returned invalid finding metadata")
             metadata = extra.get("metadata") or {}
-            raw_path = Path(result.get("path", ""))
+            if not isinstance(metadata, dict):
+                metadata = {}
+            raw_path = Path(result_path)
             resolved_path = (
                 raw_path.resolve()
                 if raw_path.is_absolute()
@@ -195,16 +404,18 @@ class SecurityScanService:
             )
             try:
                 file = str(resolved_path.relative_to(source_directory.resolve()))
-            except ValueError:
-                file = str(raw_path)
+            except ValueError as error:
+                raise SecurityScanError(
+                    "Semgrep finding path is outside the project source"
+                ) from error
             findings.append(
                 {
-                    "rule_id": str(result.get("check_id", "unknown")),
+                    "rule_id": rule_id,
                     "severity": str(extra.get("severity", "UNKNOWN")).upper(),
                     "cwe": self._values(metadata.get("cwe")),
                     "owasp": self._values(metadata.get("owasp")),
                     "file": file.replace("\\", "/"),
-                    "line": int((result.get("start") or {}).get("line") or 1),
+                    "line": start["line"],
                     "message": str(extra.get("message", "")),
                     "metadata": metadata,
                 }
@@ -213,7 +424,11 @@ class SecurityScanService:
 
     @staticmethod
     def _summary(
-        payload: dict, findings: list[dict], *, duration_ms: int | None = None
+        payload: dict,
+        findings: list[dict],
+        *,
+        duration_ms: int | None = None,
+        source_directory: Path | None = None,
     ) -> dict:
         scanned = (payload.get("paths") or {}).get("scanned") or []
         scanned_files = {
@@ -227,11 +442,84 @@ class SecurityScanService:
                 for result in payload.get("results", [])
                 if isinstance(result, dict) and result.get("path")
             }
+        diagnostics = SecurityScanService._diagnostics(payload)
+        skipped = (payload.get("paths") or {}).get("skipped") or []
+        skipped_by_reason = Counter(
+            str(item.get("reason") or "unknown")
+            for item in skipped
+            if isinstance(item, dict)
+        )
+        skipped_failures = sum(
+            count
+            for reason, count in skipped_by_reason.items()
+            if reason in SCANNER_FAILURE_SKIP_REASONS
+        )
+        unsupported_files = sum(
+            count
+            for reason, count in skipped_by_reason.items()
+            if reason in UNSUPPORTED_SKIP_REASONS
+        )
+        unsupported_files += sum(
+            item["category"] == "unsupported" for item in diagnostics
+        )
+        if source_directory is not None:
+            source_directory = source_directory.resolve()
+
+            def resolve_reported_path(value: object) -> Path:
+                path = Path(str(value))
+                return (
+                    path.resolve()
+                    if path.is_absolute()
+                    else (source_directory / path).resolve()
+                )
+
+            try:
+                source_files = {
+                    path.resolve()
+                    for path in source_directory.rglob("*")
+                    if path.is_file()
+                    and not any(
+                        part in DEFAULT_EXCLUDES
+                        for part in path.relative_to(source_directory).parts[:-1]
+                    )
+                }
+            except OSError:
+                source_files = set()
+            scanned_targets = {
+                resolve_reported_path(path) for path in scanned_files
+            }
+            skipped_targets = {
+                resolve_reported_path(item["path"])
+                for item in skipped
+                if isinstance(item, dict) and item.get("path")
+            }
+            unreported_files = {
+                path
+                for path in source_files
+                if path not in scanned_targets
+                and not any(
+                    path == skipped or path.is_relative_to(skipped)
+                    for skipped in skipped_targets
+                )
+            }
+            unsupported_files += len(unreported_files)
+        category_counts = Counter(item["category"] for item in diagnostics)
+        scanner_errors = category_counts["scanner_failure"] + skipped_failures
         return {
             "total_findings": len(findings),
             "by_severity": dict(Counter(item["severity"] for item in findings)),
             "files_scanned": len(scanned_files),
-            "errors": len(payload.get("errors") or []),
+            "errors": scanner_errors,
+            "warnings": category_counts["warning"],
+            "informational": category_counts["information"],
+            "parser_errors": category_counts["parser_error"],
+            "unsupported_files": unsupported_files,
+            "skipped_files": sum(skipped_by_reason.values()),
+            "skipped_by_reason": dict(skipped_by_reason),
+            "diagnostics": diagnostics[:100],
             "engine": "semgrep",
+            "engine_version": (
+                str(payload["version"]) if payload.get("version") else None
+            ),
             "duration_ms": duration_ms,
         }
