@@ -22,6 +22,18 @@ export interface FileMetadata {
 export interface DependencyRun extends DependencyResponse {
   project_id: string; project_path: string; files: FileMetadata[]
 }
+export interface SecurityFinding {
+  id: string; rule_id: string; severity: string; cwe: string[]; owasp: string[]
+  file: string; line: number; message: string; metadata: Record<string, unknown>
+}
+export interface SecurityScan {
+  run_id: string; project_id: string; status: string
+  progress_percent: number
+  summary: { total_findings: number; by_severity: Record<string, number>; files_scanned: number; errors: number; engine: string; duration_ms?: number | null } | null
+  error_message: string | null; retry_count: number
+  created_at: string; started_at: string | null; finished_at: string | null
+  findings: SecurityFinding[]
+}
 
 export interface ApiEndpoint {
   method: string; route: string; handler: string; file: string
@@ -53,6 +65,7 @@ export interface UnderstandingResponse {
 
 export interface PipelineState {
   project_id: string
+  security_scan: SecurityScan | null
   dependency: DependencyRun | null
   understanding: UnderstandingResponse | null
   generation: TestGeneration | null
@@ -168,6 +181,7 @@ export interface RuntimeValidationReport {
 
 export interface WorkflowResponse {
   project: Project
+  security_scan: SecurityScan
   dependency: {
     run_id: string
     status: string

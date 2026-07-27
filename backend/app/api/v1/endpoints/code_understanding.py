@@ -14,6 +14,7 @@ from app.agents.test_generation.test_generation_agent import TestGenerationError
 from app.agents.semantic_verification.agent import TestVerificationError
 from app.dependencies.code_understanding import CodeUnderstandingServiceDependency
 from app.dependencies.runtime_validation import RuntimeValidationServiceDependency
+from app.api.v1.endpoints.security_scans import _response as security_scan_response
 from app.schemas.code_understanding import (
     CodeUnderstandingRequest,
     CodeUnderstandingResponse,
@@ -182,6 +183,11 @@ def get_latest_pipeline_state(
     retry_metadata = _retry_metadata(understanding_run)
     return PipelineStateResponse(
         project_id=project_id,
+        security_scan=(
+            security_scan_response(security_run)
+            if (security_run := state.get("security_scan_run"))
+            else None
+        ),
         dependency=(
             {
                 "run_id": dependency_run.id,

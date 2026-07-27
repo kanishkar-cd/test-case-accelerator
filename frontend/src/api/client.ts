@@ -1,4 +1,4 @@
-import type { DependencyResponse, DependencyRun, PipelineState, Project, ProjectList, QualityLoop, RuntimeValidationReport, RuntimeValidationRun, TestGeneration, UnderstandingResponse, VerificationResult, WorkflowResponse } from './types'
+import type { DependencyResponse, DependencyRun, PipelineState, Project, ProjectList, QualityLoop, RuntimeValidationReport, RuntimeValidationRun, SecurityScan, TestGeneration, UnderstandingResponse, VerificationResult, WorkflowResponse } from './types'
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api'
 
@@ -27,6 +27,9 @@ export const api = {
   github: (body: { name: string; description?: string; github_url: string }) => request<Project>('/projects/github', json(body)),
   deleteProject: (id: string) => request<void>(`/projects/${id}`, { method: 'DELETE' }),
   dependency: (projectId: string) => request<DependencyResponse>(`/projects/${projectId}/dependencies`, { method: 'POST' }),
+  securityScan: (projectId: string) => request<SecurityScan>(`/projects/${projectId}/security-scans`, { method: 'POST' }),
+  latestSecurityScan: (projectId: string) => request<SecurityScan>(`/projects/${projectId}/security-scan-runs/latest`),
+  retrySecurityScan: (runId: string) => request<SecurityScan>(`/security-scan-runs/${runId}/retry`, { method: 'POST' }),
   dependencyRun: (runId: string) => request<DependencyRun>(`/dependency-runs/${runId}`),
   latestDependencyRun: (projectId: string) => request<DependencyRun>(`/projects/${projectId}/dependency-runs/latest`),
   understand: (projectId: string, runId: string) => request<UnderstandingResponse>(`/projects/${projectId}/understand`, json({ dependency_run_id: runId })),

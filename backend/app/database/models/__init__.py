@@ -16,6 +16,7 @@ from app.database.models.runtime_validation import (
     RuntimeValidationRun,
     RuntimeValidationStatus,
 )
+from app.database.models.security_scan import SecurityFinding, SecurityScanRun
 
 __all__ = [
     "AnalysisStatus",
@@ -30,4 +31,6 @@ __all__ = [
     "RuntimeTestStatus",
     "RuntimeValidationRun",
     "RuntimeValidationStatus",
+    "SecurityFinding",
+    "SecurityScanRun",
 ]

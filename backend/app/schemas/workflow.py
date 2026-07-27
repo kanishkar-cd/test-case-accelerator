@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict
 from app.schemas.code_understanding import CodeUnderstandingResponse
 from app.schemas.dependency import DependencyResponse
 from app.schemas.project import ProjectResponse
+from app.schemas.security_scan import SecurityScanResponse
 
 
 class WorkflowResponse(BaseModel):
@@ -13,5 +14,6 @@ class WorkflowResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project: ProjectResponse
+    security_scan: SecurityScanResponse
     dependency: DependencyResponse
     pipeline: CodeUnderstandingResponse

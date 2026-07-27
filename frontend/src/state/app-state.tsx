@@ -1,8 +1,9 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api } from '../api/client'
-import type { DependencyRun, Project, QualityLoop, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState } from '../api/types'
+import type { DependencyRun, Project, QualityLoop, SecurityScan, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState } from '../api/types'
 
 export interface Artifacts {
+  securityScan?: SecurityScan
   dependency?: DependencyRun
   understanding?: UnderstandingResponse
   generation?: TestGeneration
@@ -29,6 +30,8 @@ export interface PipelineJob {
   iteration: number
   retryAttempt?: number
   resumedStage?: string
+  kind: 'security_scan' | 'pipeline'
+  completionPath: string
   timeline: JobActivity[]
   error?: string
 }
@@ -42,11 +45,11 @@ interface AppState {
   artifactsLoading: boolean
   activities: Activity[]; record: (label: string, detail: string) => void
   uploadMode: UploadMode | null; openUpload: (mode: UploadMode) => void; closeUpload: () => void
-  jobs: Record<string, PipelineJob>; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
+  jobs: Record<string, PipelineJob>; startSecurityScan: (project: Project) => void; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
 }
 
 function reconstructJobFromState(projectId: string, projectName: string, state: PipelineState): PipelineJob | null {
-  if (!state.dependency && !state.understanding && !state.generation && !state.verification && !state.quality) {
+  if (!state.security_scan && !state.dependency && !state.understanding && !state.generation && !state.verification && !state.quality) {
     return null
   }
 
@@ -65,6 +68,20 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     at: new Date(),
     status: 'complete'
   })
+
+  if (state.security_scan) {
+    const scanDone = state.security_scan.status === 'completed'
+    const scanFailed = state.security_scan.status === 'failed'
+    timeline.push({
+      id: 't-security',
+      label: scanFailed ? 'Security scan failed' : scanDone ? 'Security scan complete' : 'Scanning for security risks',
+      detail: scanFailed ? (state.security_scan.error_message ?? 'Semgrep failed.') : scanDone ? `${state.security_scan.summary?.total_findings ?? 0} findings detected.` : 'Semgrep is analyzing source files.',
+      at: new Date(),
+      status: scanFailed ? 'failed' : scanDone ? 'complete' : 'active',
+    })
+    if (scanFailed) { status = 'failed'; progress = 25; stage = 'Analysis stopped'; error = state.security_scan.error_message ?? 'Security scan failed' }
+    else if (scanDone && !state.dependency) { status = 'complete'; progress = 100; stage = 'Security scan complete' }
+  }
 
   if (state.dependency) {
     const isDone = state.dependency.status === 'completed'
@@ -181,6 +198,8 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     error,
     retryAttempt: state.retry_count,
     resumedStage: state.resumed_stage ?? state.failed_stage ?? undefined,
+    kind: state.dependency ? 'pipeline' : 'security_scan',
+    completionPath: state.dependency ? '/test-cases' : `/security-report/${projectId}`,
   }
 }
 
@@ -252,7 +271,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }))
   }
 
-  const startPipeline = (project: Project) => {
+  const startSecurityScan = (project: Project) => {
     const projectId = project.id
     setActiveProjectId(projectId)
     setJobs((current) => ({
@@ -260,49 +279,95 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       [projectId]: {
         projectId,
         projectName: project.name,
-        stage: 'Preparing analysis',
-        progress: 8,
+        stage: 'Scanning source code with Semgrep',
+        progress: 12,
         status: 'running',
-        estimatedTime: 'About 3–5 min',
+        estimatedTime: 'About 1–2 min',
         iteration: 0,
+        kind: 'security_scan',
+        completionPath: `/security-report/${projectId}`,
         timeline: [{
           id: crypto.randomUUID(),
           label: 'Project received',
-          detail: 'Source is secure and ready for AI analysis.',
+          detail: 'Source is ready for security analysis.',
           at: new Date(),
           status: 'complete',
         }],
       },
     }))
-    record('Analysis started', project.name)
+    record('Security scan started', project.name)
 
     void (async () => {
       try {
-        updateJob(projectId, { stage: 'Mapping your project structure', progress: 18 })
+        updateJob(projectId, { progress: 50 })
+        const securityScan = await api.securityScan(projectId)
+        setProjectArtifacts(projectId, { securityScan })
+        addJobActivity(projectId, 'Security scan complete', `${securityScan.summary?.total_findings ?? 0} findings detected by Semgrep.`)
+        updateJob(projectId, { stage: 'Security scan complete', progress: 100, status: 'complete', estimatedTime: 'Complete' })
+        record('Security scan completed', `${project.name}: ${securityScan.summary?.total_findings ?? 0} findings`)
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Security scan could not be completed'
+        addJobActivity(projectId, 'Security scan failed', message, 'failed')
+        updateJob(projectId, { stage: 'Security scan stopped', status: 'failed', error: message })
+        record('Security scan failed', `${project.name}: ${message}`)
+      }
+    })()
+  }
+
+  const startPipeline = (project: Project) => {
+    const projectId = project.id
+    const securityScan = artifactsByProject[projectId]?.securityScan
+    if (!securityScan || securityScan.status !== 'completed') return
+    setActiveProjectId(projectId)
+    setJobs((current) => ({
+      ...current,
+      [projectId]: {
+        projectId,
+        projectName: project.name,
+        stage: 'Mapping your project structure',
+        progress: 18,
+        status: 'running',
+        estimatedTime: 'About 3–5 min',
+        iteration: 0,
+        kind: 'pipeline',
+        completionPath: '/test-cases',
+        timeline: [{
+          id: crypto.randomUUID(),
+          label: 'Security scan complete',
+          detail: `${securityScan.summary?.total_findings ?? 0} findings detected by Semgrep.`,
+          at: new Date(),
+          status: 'complete',
+        }],
+      },
+    }))
+    record('Test generation started', project.name)
+
+    void (async () => {
+      try {
         const dependencyStart = await api.dependency(projectId)
         const dependency = await api.dependencyRun(dependencyStart.run_id)
-        setProjectArtifacts(projectId, { dependency })
+        setProjectArtifacts(projectId, { securityScan, dependency })
         addJobActivity(projectId, 'Project mapped', `${dependency.files.length} source files prepared for analysis.`)
 
         updateJob(projectId, { stage: 'Understanding architecture and behavior', progress: 36, estimatedTime: 'About 2–4 min' })
         const understanding = await api.understand(projectId, dependency.run_id)
-        setProjectArtifacts(projectId, { dependency, understanding })
+        setProjectArtifacts(projectId, { securityScan, dependency, understanding })
         addJobActivity(projectId, 'Code intelligence ready', understanding.result?.project_summary ?? 'Architecture and behavior were analyzed.')
 
         updateJob(projectId, { stage: 'Designing high-value test scenarios', progress: 54, estimatedTime: 'About 2 min' })
         const generation = await api.generate(projectId, understanding.run_id)
-        setProjectArtifacts(projectId, { dependency, understanding, generation })
+        setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation })
         addJobActivity(projectId, 'Test suite drafted', `${generation.total_after_deduplication} unique test cases generated.`)
 
         updateJob(projectId, { stage: 'Validating tests against your code', progress: 70, estimatedTime: 'About 1–2 min' })
         const verification = await api.verify(projectId, understanding.run_id, generation.generated_test_cases)
-        setProjectArtifacts(projectId, { dependency, understanding, generation, verification })
+        setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation, verification })
         addJobActivity(projectId, 'Evidence checked', `${verification.summary.verified} tests verified against source evidence.`)
 
         updateJob(projectId, { stage: 'Improving weak coverage automatically', progress: 84, estimatedTime: 'Under a minute', iteration: 1 })
         let quality = await api.optimize(projectId, understanding.run_id, generation.generated_test_cases, verification)
         for (let resumeAttempt = 1; quality.processing_status === 'partial_success' && resumeAttempt <= 2; resumeAttempt += 1) {
-          setProjectArtifacts(projectId, { dependency, understanding, generation: quality.test_generation, verification: quality.test_verification, quality })
+          setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation: quality.test_generation, verification: quality.test_verification, quality })
           updateJob(projectId, { stage: 'Waiting for AI capacity', status: 'running', estimatedTime: 'Resuming automatically', iteration: quality.iterations })
           addJobActivity(projectId, 'Optimization paused', `Providers are cooling down. Resume attempt ${resumeAttempt} will start automatically.`)
           await new Promise(resolve => window.setTimeout(resolve, 5000))
@@ -312,6 +377,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
         updateJob(projectId, { stage: 'Preparing your final workspace', progress: 96, estimatedTime: 'A few seconds', iteration: quality.iterations })
         const finalArtifacts: Artifacts = {
+          securityScan,
           dependency,
           understanding,
           generation: quality.test_generation,
@@ -338,7 +404,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const currentArtifacts = artifactsByProject[projectId] ?? {}
     const completedStages = new Set<number>()
     let currentStageNum = 2
-    let currentStageLabel = 'Mapping your project structure'
     let progress = 18
 
     completedStages.add(1)
@@ -346,25 +411,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (currentArtifacts.dependency?.status === 'completed') {
       completedStages.add(2)
       currentStageNum = 3
-      currentStageLabel = 'Understanding architecture and behavior'
       progress = 36
     }
     if (currentArtifacts.understanding?.status === 'completed') {
       completedStages.add(3)
       currentStageNum = 4
-      currentStageLabel = 'Designing high-value test scenarios'
       progress = 54
     }
     if (currentArtifacts.generation) {
       completedStages.add(4)
       currentStageNum = 5
-      currentStageLabel = 'Validating tests against your code'
       progress = 70
     }
     if (currentArtifacts.verification) {
       completedStages.add(5)
       currentStageNum = 6
-      currentStageLabel = 'Improving weak coverage automatically'
       progress = 84
     }
 
@@ -382,6 +443,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           status: 'running',
           estimatedTime: job?.estimatedTime ?? 'About 2–4 min',
           iteration: job?.iteration ?? 0,
+          kind: 'pipeline',
+          completionPath: '/test-cases',
           timeline: [
             ...(job?.timeline ?? []),
             {
@@ -401,11 +464,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void (async () => {
       try {
         const runId = currentArtifacts.understanding?.run_id
-        if (!runId) throw new Error('Failed pipeline run is unavailable')
-        await api.retryPipeline(runId)
+        if (runId) await api.retryPipeline(runId)
+        else await api.resume(projectId)
         const state = await api.pipelineState(projectId)
         
         const finalArtifacts: Artifacts = {
+          securityScan: state.security_scan ?? undefined,
           dependency: state.dependency ?? undefined,
           understanding: state.understanding ?? undefined,
           generation: state.generation ?? undefined,
@@ -465,6 +529,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const poll = () => api.pipelineState(projectId).then((state) => {
       if (cancelled) return
       setProjectArtifacts(projectId, {
+        securityScan: state.security_scan ?? undefined,
         dependency: state.dependency ?? undefined,
         understanding: state.understanding ?? undefined,
         generation: state.generation ?? undefined,
@@ -506,7 +571,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const value = useMemo(() => ({
     projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading,
     activities, record, uploadMode, openUpload: setUploadMode,
-    closeUpload: () => setUploadMode(null), jobs, startPipeline, resumePipeline,
+    closeUpload: () => setUploadMode(null), jobs, startSecurityScan, startPipeline, resumePipeline,
   }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs, resumePipeline])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }

@@ -60,3 +60,7 @@ class Project(Base):
         back_populates="project",
         cascade="all, delete-orphan",
     )
+    security_scan_runs: Mapped[list["SecurityScanRun"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )

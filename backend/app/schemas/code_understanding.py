@@ -18,6 +18,7 @@ from app.schemas.test_verification import TestVerificationResult
 from app.schemas.dependency import DependencyRunDetail
 from app.schemas.test_quality import QualityLoopResult
 from app.schemas.runtime_preparation import RuntimeExecutionPlan
+from app.schemas.security_scan import SecurityScanResponse
 
 
 class CodeUnderstandingRequest(BaseModel):
@@ -71,6 +72,7 @@ class PipelineStateResponse(BaseModel):
     """Latest persisted Stage 2-6 artifacts for a project."""
 
     project_id: uuid.UUID
+    security_scan: SecurityScanResponse | None = None
     dependency: DependencyRunDetail | None = None
     understanding: CodeUnderstandingResponse | None = None
     generation: TestGenerationResponse | None = None

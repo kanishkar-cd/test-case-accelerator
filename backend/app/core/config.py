@@ -89,6 +89,9 @@ class Settings(BaseSettings):
         gt=0,
     )
     max_zip_compression_ratio: float = Field(default=100.0, gt=0)
+    semgrep_executable: str = Field(default="semgrep", min_length=1)
+    semgrep_config: str = Field(default="auto", min_length=1)
+    semgrep_timeout_seconds: int = Field(default=300, gt=0)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:3000",

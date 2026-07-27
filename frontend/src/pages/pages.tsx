@@ -104,11 +104,11 @@ export function ProcessingPage() {
   const navigate = useNavigate()
   const job = state.jobs[id]
   useEffect(() => { if (id && state.activeProjectId !== id) state.setActiveProjectId(id) }, [id])
-  useEffect(() => { if (job?.status === 'complete') { const timer = window.setTimeout(() => navigate('/test-cases', { replace: true }), 700); return () => window.clearTimeout(timer) } }, [job?.status, navigate])
+  useEffect(() => { if (job?.status === 'complete') { const timer = window.setTimeout(() => navigate(job.completionPath, { replace: true }), 700); return () => window.clearTimeout(timer) } }, [job?.status, job?.completionPath, navigate])
   if (!job) return <div className="page narrow"><PageHeader title="Loading saved results" subtitle="Checking the latest analysis for this project." /><Loading /></div>
   return <div className="assistant-page"><div className="assistant-workspace">
     <header className="assistant-header"><div className={`assistant-avatar ${job.status}`}><Bot size={26} /></div><div><span className="assistant-presence"><i /> TestForge AI · {job.status === 'running' ? 'Working' : job.status === 'complete' ? 'Complete' : 'Paused'}</span><h1>{job.projectName}</h1></div><Badge tone={job.status === 'failed' ? 'danger' : job.status === 'complete' ? 'success' : 'info'}>{job.status}</Badge></header>
-    <section className="assistant-message"><div className="message-icon"><Sparkles size={18} /></div><div><span>Current task</span><h2>{job.status === 'failed' ? 'I need your attention' : job.status === 'complete' ? 'Your verified test suite is ready' : job.stage}</h2><p>{job.status === 'running' ? 'I’m reading your project, checking assumptions against source evidence, and improving weak coverage automatically. No action is needed.' : job.status === 'complete' ? 'I’ve saved the optimized test suite and quality report. Opening your workspace now.' : 'Everything completed so far is saved. You can return to the project at any time.'}</p></div></section>
+    <section className="assistant-message"><div className="message-icon"><Sparkles size={18} /></div><div><span>Current task</span><h2>{job.status === 'failed' ? 'I need your attention' : job.status === 'complete' ? (job.kind === 'security_scan' ? 'Your security report is ready' : 'Your verified test suite is ready') : job.stage}</h2><p>{job.status === 'running' ? (job.kind === 'security_scan' ? 'Semgrep is checking the uploaded source for security findings. Test generation has not started.' : 'I’m reading your project, checking assumptions against source evidence, and improving weak coverage automatically. No action is needed.') : job.status === 'complete' ? (job.kind === 'security_scan' ? 'The scan is saved. Opening the Security Report for your review.' : 'I’ve saved the optimized test suite and quality report. Opening your workspace now.') : 'Everything completed so far is saved. You can return to the project at any time.'}</p></div></section>
     {job.status === 'failed' && job.error && <ErrorNotice message={job.error} />}
     <div className="assistant-stats"><div><Gauge size={18} /><span>Progress<strong>{job.progress}%</strong></span></div><div><Clock3 size={18} /><span>Estimated time<strong>{job.estimatedTime}</strong></span></div><div><TrendingUp size={18} /><span>{job.retryAttempt ? 'Retry attempt' : 'Quality iteration'}<strong>{job.retryAttempt || job.iteration || 'Preparing'}</strong></span></div></div>
     {job.resumedStage && <p className="muted">Resumed stage: {job.resumedStage.replaceAll('_', ' ')}</p>}
@@ -122,7 +122,10 @@ export function ProcessingPage() {
           disabled={job.stage.startsWith('Resuming')}
           onClick={() => {
             const project = state.projects.find((p) => p.id === id)
-            if (project) state.resumePipeline(project)
+            if (project) {
+              if (job.kind === 'security_scan') state.startSecurityScan(project)
+              else state.resumePipeline(project)
+            }
           }}
         >
           {job.stage.startsWith('Resuming') ? 'Resuming...' : 'Retry'}
@@ -132,7 +135,10 @@ export function ProcessingPage() {
           disabled={job.stage.startsWith('Resuming')}
           onClick={() => {
             const project = state.projects.find((p) => p.id === id)
-            if (project) state.startPipeline(project)
+            if (project) {
+              if (job.kind === 'security_scan') state.startSecurityScan(project)
+              else state.startPipeline(project)
+            }
           }}
         >
           Restart
@@ -143,6 +149,57 @@ export function ProcessingPage() {
       </div>
     )}
   </div></div>
+}
+
+const severityTone = (severity: string) => severity === 'ERROR' || severity === 'CRITICAL' || severity === 'HIGH'
+  ? 'danger' as const
+  : severity === 'WARNING' || severity === 'MEDIUM'
+    ? 'warning' as const
+    : 'info' as const
+
+function formatScanDuration(duration?: number | null) {
+  if (duration == null) return '—'
+  if (duration < 1000) return `${duration} ms`
+  return `${(duration / 1000).toFixed(duration < 10_000 ? 1 : 0)} s`
+}
+
+export function SecurityReportPage() {
+  const { id = '' } = useParams()
+  const state = useAppState()
+  const navigate = useNavigate()
+  useEffect(() => { if (id && state.activeProjectId !== id) state.setActiveProjectId(id) }, [id])
+  const project = state.projects.find((item) => item.id === id)
+  const scan = state.artifacts.securityScan
+  const summary = scan?.summary
+  const severities = Object.entries(summary?.by_severity ?? {}).sort(([, left], [, right]) => right - left)
+  const proceed = () => {
+    if (!project || scan?.status !== 'completed') return
+    state.startPipeline(project)
+    navigate(`/processing/${project.id}`)
+  }
+
+  if (state.artifactsLoading && !scan) return <div className="page"><PageHeader title="Security Report" subtitle="Loading the latest Semgrep scan." /><Loading /></div>
+  if (!scan) return <div className="page"><PageHeader title="Security Report" subtitle="Review security findings before test generation." /><Empty title="No security scan found" detail="Run a security scan for this project before continuing." action={<Button onClick={() => navigate('/projects')}>Back to projects</Button>} /></div>
+
+  return <div className="page">
+    <PageHeader
+      title="Security Report"
+      subtitle={project ? `Semgrep findings for ${project.name}.` : 'Semgrep scan results.'}
+      action={<div className="header-actions"><Button variant="secondary" onClick={() => download(`${project?.name ?? 'project'}-security-scan`, scan)}><Download size={16} /> Download JSON</Button><Button disabled={scan.status !== 'completed'} onClick={proceed}>Proceed to Test Case Generation <ArrowRight size={16} /></Button></div>}
+    />
+    <div className="metrics">
+      <MetricCard icon={ShieldCheck} title="Scan status" value={<Badge tone={tone(scan.status)}>{scan.status}</Badge>} helper={`Progress ${scan.progress_percent}%`} />
+      <MetricCard icon={Clock3} title="Duration" value={formatScanDuration(summary?.duration_ms)} helper="Semgrep execution time" />
+      <MetricCard icon={FileArchive} title="Files scanned" value={summary?.files_scanned ?? 0} helper={`${summary?.errors ?? 0} scanner errors`} />
+      <MetricCard icon={CircleAlert} title="Findings" value={summary?.total_findings ?? scan.findings.length} helper="Total detected issues" />
+    </div>
+    <Section title="Severity summary" description="Findings grouped by Semgrep severity.">
+      {severities.length ? <div className="security-severity-grid">{severities.map(([severity, count]) => <div key={severity}><Badge tone={severityTone(severity)}>{severity}</Badge><strong>{count}</strong></div>)}</div> : <div className="positive-insight"><ShieldCheck size={18} /><div><strong>No security findings</strong><small>Semgrep returned no findings for this scan.</small></div></div>}
+    </Section>
+    <Section title="Findings" description={`${scan.findings.length} persisted finding${scan.findings.length === 1 ? '' : 's'} from the JSON report.`}>
+      {scan.findings.length ? <div className="table-card"><div className="table-scroll"><table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>CWE / OWASP</th><th>Message</th></tr></thead><tbody>{scan.findings.map((finding) => <tr key={finding.id}><td><Badge tone={severityTone(finding.severity)}>{finding.severity}</Badge></td><td><strong>{finding.rule_id}</strong></td><td><strong>{finding.file}</strong><small>Line {finding.line}</small></td><td><span>{[...finding.cwe, ...finding.owasp].join(' · ') || '—'}</span></td><td><span>{finding.message}</span></td></tr>)}</tbody></table></div></div> : <Empty title="No findings detected" detail="The scan completed without identifying security findings." />}
+    </Section>
+  </div>
 }
 
 function TestCaseGroups({ tests }: { tests: TestCase[] }) {
@@ -182,6 +239,7 @@ export function ReportsPage() {
   const verification = state.artifacts.verification
   const generation = state.artifacts.generation
   const understanding = state.artifacts.understanding?.result
+  const security = state.artifacts.securityScan
   const project = state.projects.find((item) => item.id === state.activeProjectId)
   const coverage = quality?.quality_evaluation.dimension_scores.coverage ?? generation?.coverage_summary.requirement_coverage ?? 0
   const feedbackMissing = quality?.quality_evaluation.feedback.missing_categories
@@ -189,6 +247,7 @@ export function ReportsPage() {
   const recommendations = quality?.quality_evaluation.recommendations ?? []
   const riskCount = (understanding?.ambiguities?.length ?? 0) + (verification?.summary.failed ?? 0)
   const exports = [
+    ['Security scan', 'security-scan', security],
     ['Generated test cases', 'test-cases', generation],
     ['Verification results', 'verification', verification],
     ['Coverage and quality', 'quality-report', quality],
@@ -202,6 +261,7 @@ export function ReportsPage() {
         <article className="report-number-card"><div className="card-icon"><TestTube2 size={20} /></div><span>Generated tests</span><strong>{generation.total_after_deduplication}</strong><small>{generation.total_generated - generation.total_after_deduplication} duplicates removed</small></article>
       </div>
       <div className="report-grid"><Section title="Quality dimensions" description="Final static-analysis scores after automatic regeneration. Runtime performance requires execution and is not scored here."><div className="dimension-list">{Object.entries(quality.quality_evaluation.dimension_scores).filter(([name]) => name !== 'performance').map(([name, value]) => <div key={name}><span>{name.replaceAll('_', ' ')}</span><strong>{value}%</strong><div><i style={{ width: `${value}%` }} /></div></div>)}</div></Section>
+        <Section title="Security scan" description={`Semgrep JSON report across ${security?.summary?.files_scanned ?? 0} scanned files.`}><div className="insight-card-list">{security?.findings.length ? security.findings.slice(0, 20).map((finding) => <div key={finding.id}><CircleAlert size={17} /><div><strong>{finding.severity} · {finding.rule_id}</strong><small>{finding.file}:{finding.line} · {finding.message}</small>{(finding.cwe.length > 0 || finding.owasp.length > 0) && <small>{[...finding.cwe, ...finding.owasp].join(' · ')}</small>}</div></div>) : <div className="positive-insight"><ShieldCheck size={18} /><div><strong>No security findings</strong><small>Semgrep returned no findings for this scan.</small></div></div>}</div></Section>
         <Section title="Coverage gaps" description="Areas the AI recommends reviewing next."><div className="insight-card-list">{missingCoverage.length ? missingCoverage.map((item) => <div key={item}><CircleAlert size={17} /><div><strong>{item}</strong><small>Additional scenarios may improve coverage.</small></div></div>) : <div className="positive-insight"><CheckCircle2 size={18} /><div><strong>No missing categories reported</strong><small>The configured coverage target is represented.</small></div></div>}</div></Section></div>
       <div className="report-grid"><Section title="AI recommendations" description="Actionable guidance from the final evaluation."><div className="recommendation-list">{recommendations.length ? recommendations.map((recommendation, index) => <div key={`${recommendation}-${index}`}><span><Lightbulb size={16} /></span><p>{recommendation}</p></div>) : <div className="positive-insight"><CheckCircle2 size={18} /><div><strong>No additional recommendations</strong><small>The quality evaluator returned no outstanding actions.</small></div></div>}</div></Section>
         <Section title="Export workspace" description="Download final persisted artifacts as JSON."><div className="export-card-grid">{exports.map(([label, filename, data]) => <button key={label} onClick={() => download(`${project?.name ?? 'project'}-${filename}`, data)}><span><Download size={17} /></span><div><strong>{label}</strong><small>JSON export</small></div><ArrowRight size={16} /></button>)}</div></Section></div>

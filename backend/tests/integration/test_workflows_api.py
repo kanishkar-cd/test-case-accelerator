@@ -8,13 +8,25 @@ from app.services.workflow_service import WorkflowResult
 
 
 def _workflow_result(project):
+    security_run = Mock(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        status="completed",
+        summary={"total_findings": 0},
+        error_message=None,
+        retry_count=0,
+        created_at=project.created_at,
+        started_at=None,
+        finished_at=None,
+        findings=[],
+    )
     dependency_run = Mock(id=uuid.uuid4(), status="completed")
     pipeline_run = Mock(
         id=uuid.uuid4(),
         status="completed",
         result={"project_summary": "Example", "architecture": "Layered"},
     )
-    return WorkflowResult(project, dependency_run, pipeline_run)
+    return WorkflowResult(project, security_run, dependency_run, pipeline_run)
 
 
 def test_github_workflow_runs_stages_one_through_five(client, project_factory) -> None:

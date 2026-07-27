@@ -18,6 +18,7 @@ from app.core.config import settings, validate_llm_provider_configuration
 from app.database.repositories.code_understanding_repository import (
     CodeUnderstandingRepository,
 )
+from app.database.repositories.security_scan_repository import SecurityScanRepository
 from app.database.session import get_db_session
 from app.dependencies.dependency import DependencyRepositoryDependency
 from app.dependencies.project import (
@@ -185,6 +186,7 @@ QualityLoopServiceDependency = Annotated[
 
 
 def get_code_understanding_service(
+    session: Annotated[Session, Depends(get_db_session)],
     project_repository: ProjectRepositoryDependency,
     dependency_repository: DependencyRepositoryDependency,
     code_understanding_repository: CodeUnderstandingRepositoryDependency,
@@ -217,6 +219,7 @@ def get_code_understanding_service(
         stage3_enrichment_cache_ttl=settings.stage3_enrichment_cache_ttl_seconds,
         runtime_preparation_cache_ttl=settings.runtime_preparation_cache_ttl_seconds,
         checkpoint_cache_ttl=settings.pipeline_checkpoint_cache_ttl_seconds,
+        security_scan_repository=SecurityScanRepository(session),
     )
 
 

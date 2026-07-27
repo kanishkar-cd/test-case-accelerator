@@ -26,6 +26,8 @@ from app.services.code_understanding.code_understanding_service import (
 )
 from app.services.ingestion.github_clone_service import GitHubCloneError
 from app.services.workflow_service import WorkflowError, WorkflowResult
+from app.services.security_scan import SecurityScanError
+from app.api.v1.endpoints.security_scans import _response as security_response
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 
@@ -100,7 +102,7 @@ def resume_workflow(
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, "Workflow provider failed"
         ) from error
-    except (WorkflowError, CodeUnderstandingError, FileNotFoundError) as error:
+    except (WorkflowError, CodeUnderstandingError, SecurityScanError, FileNotFoundError) as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
     except SQLAlchemyError as error:
         raise HTTPException(
@@ -128,7 +130,7 @@ def _execute_workflow(
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, "Workflow provider failed"
         ) from error
-    except (WorkflowError, CodeUnderstandingError, FileNotFoundError) as error:
+    except (WorkflowError, CodeUnderstandingError, SecurityScanError, FileNotFoundError) as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
     except SQLAlchemyError as error:
         raise HTTPException(
@@ -144,6 +146,7 @@ def _response(result: WorkflowResult) -> WorkflowResponse:
     run = result.code_understanding_run
     return WorkflowResponse(
         project=ProjectResponse.model_validate(result.project),
+        security_scan=security_response(result.security_scan_run),
         dependency={
             "run_id": result.dependency_run.id,
             "status": result.dependency_run.status,

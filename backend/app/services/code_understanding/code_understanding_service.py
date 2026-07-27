@@ -93,6 +93,7 @@ class CodeUnderstandingService:
         stage3_enrichment_cache_ttl: int = int(CacheTTL.CODE_UNDERSTANDING_CACHE),
         runtime_preparation_cache_ttl: int = int(CacheTTL.QUALITY_CACHE),
         checkpoint_cache_ttl: int = int(CacheTTL.QUALITY_CACHE),
+        security_scan_repository=None,
     ) -> None:
         if max_file_characters <= 0 or max_total_characters <= 0:
             raise ValueError("Code-understanding context limits must be positive")
@@ -120,6 +121,7 @@ class CodeUnderstandingService:
         self._stage3_enrichment_cache_ttl = stage3_enrichment_cache_ttl
         self._runtime_preparation_cache_ttl = runtime_preparation_cache_ttl
         self._checkpoint_cache_ttl = checkpoint_cache_ttl
+        self._security_scan_repository = security_scan_repository
 
     def run(
         self,
@@ -1052,10 +1054,17 @@ class CodeUnderstandingService:
         understanding_run = (
             self._code_understanding_repository.get_latest_by_project_id(project_id)
         )
+        security_repository = getattr(self, "_security_scan_repository", None)
+        security_scan_run = (
+            security_repository.get_latest_by_project_id(project_id)
+            if security_repository is not None
+            else None
+        )
         result = dict(understanding_run.result or {}) if understanding_run else {}
         return {
             "project_id": project_id,
             "dependency_run": dependency_run,
+            "security_scan_run": security_scan_run,
             "understanding_run": understanding_run,
             "test_generation": result.get("test_generation"),
             "test_verification": result.get("test_verification"),
