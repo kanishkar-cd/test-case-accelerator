@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 
 from app.database.models.runtime_validation import RuntimeValidationRun
@@ -95,6 +96,15 @@ class RuntimeValidationService:
             available_ids = {case.id for case in test_cases}
         if test_case_ids is not None:
             requested = set(test_case_ids)
+            missing = requested - available_ids
+            if missing:
+                raise RuntimeArtifactNotReadyError(
+                    f"Unknown test case IDs: {', '.join(sorted(missing))}"
+                )
+            if plan_payload is not None:
+                requested = self._include_runtime_prerequisites(
+                    test_cases, requested
+                )
             test_cases = [
                 case for case in test_cases
                 if self._test_case_id(case) in requested
@@ -103,11 +113,6 @@ class RuntimeValidationService:
                 item for item in preparation_failures
                 if item["test_case_id"] in requested
             ]
-            missing = requested - available_ids
-            if missing:
-                raise RuntimeArtifactNotReadyError(
-                    f"Unknown test case IDs: {', '.join(sorted(missing))}"
-                )
         run = self._runtime_runs.create_run(
             project_id=project_id,
             source_stage_run_id=source_run.id,
@@ -218,6 +223,46 @@ class RuntimeValidationService:
                 "execution_time_ms": 0.0,
             })
         return executable, failures
+
+    @staticmethod
+    def _include_runtime_prerequisites(
+        targets: list[TestCase | RuntimeExecutionTarget],
+        requested: set[str],
+    ) -> set[str]:
+        """Include POST creators needed by selected parameterized API tests."""
+        runtime_targets = [
+            target for target in targets
+            if isinstance(target, RuntimeExecutionTarget)
+        ]
+        expanded = set(requested)
+        changed = True
+        while changed:
+            changed = False
+            selected = [
+                target for target in runtime_targets
+                if target.test_case_id in expanded and target.route
+            ]
+            for dependent in selected:
+                for placeholder in re.findall(
+                    r"\{([^{}:]+)(?::[^{}]+)?\}", dependent.route or ""
+                ):
+                    collection_route = (dependent.route or "").split(
+                        "{" + placeholder, 1
+                    )[0].rstrip("/")
+                    creator = next(
+                        (
+                            target for target in runtime_targets
+                            if target.test_case_id != dependent.test_case_id
+                            and target.http_method == "POST"
+                            and (target.route or "").rstrip("/")
+                            == collection_route
+                        ),
+                        None,
+                    )
+                    if creator is not None and creator.test_case_id not in expanded:
+                        expanded.add(creator.test_case_id)
+                        changed = True
+        return expanded
 
     def get_run(self, run_id: uuid.UUID) -> RuntimeValidationRun:
         run = self._runtime_runs.get_by_id(run_id)

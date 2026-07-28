@@ -1,6 +1,8 @@
+import importlib.util
 import uuid
-from pathlib import Path
 from unittest.mock import Mock
+
+import pytest
 
 from app.database.models.runtime_validation import RuntimeValidationStatus
 from app.schemas.runtime_preparation import (
@@ -72,6 +74,132 @@ def test_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
         "http://example/projects/7?notify=True"
     )
     assert result.not_executable == []
+
+
+def test_file_builder_orders_resource_creation_before_dependent_request(
+    tmp_path,
+) -> None:
+    dependent = RuntimeExecutionTarget(
+        test_case_id="TC-GET-USER",
+        route="/users/{user_id}",
+        http_method="GET",
+        expected_http_status=200,
+        path_parameters={"user_id": 1},
+        executable=True,
+    )
+    creator = RuntimeExecutionTarget(
+        test_case_id="TC-CREATE-USER",
+        route="/users",
+        http_method="POST",
+        expected_http_status=201,
+        request_payload={"email": "user@example.com"},
+        executable=True,
+    )
+
+    result = TestFileBuilder().build(
+        [dependent, creator],
+        workspace=tmp_path,
+        base_url="http://example",
+    )
+
+    assert [item.case_id for item in result.executable] == [
+        "TC-CREATE-USER",
+        "TC-GET-USER",
+    ]
+    generated = result.test_file.read_text(encoding="utf-8")
+    assert generated.index("def test_tc_create_user") < generated.index(
+        "def test_tc_get_user"
+    )
+
+
+def test_generated_runtime_tests_capture_and_substitute_created_identifier(
+    tmp_path,
+) -> None:
+    creator = RuntimeExecutionTarget(
+        test_case_id="TC-CREATE-USER",
+        route="/users",
+        http_method="POST",
+        expected_http_status=201,
+        request_payload={"email": "user@example.com"},
+        executable=True,
+    )
+    dependent = RuntimeExecutionTarget(
+        test_case_id="TC-GET-USER",
+        route="/users/{user_id}",
+        http_method="GET",
+        expected_http_status=200,
+        path_parameters={"user_id": 1},
+        executable=True,
+    )
+    result = TestFileBuilder().build(
+        [creator, dependent],
+        workspace=tmp_path,
+        base_url="http://example",
+    )
+    spec = importlib.util.spec_from_file_location(
+        "generated_runtime_dependency_test", result.test_file
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    create_response = Mock(
+        status=201,
+        read=Mock(return_value=b'{"id":73,"email":"user@example.com"}'),
+    )
+    dependent_response = Mock(
+        status=200,
+        read=Mock(return_value=b'{"id":73,"email":"user@example.com"}'),
+    )
+    module.urlopen = Mock(side_effect=[create_response, dependent_response])
+
+    getattr(module, result.executable[0].function_name)()
+    getattr(module, result.executable[1].function_name)()
+
+    requests = [call.args[0] for call in module.urlopen.call_args_list]
+    assert requests[0].full_url == "http://example/users"
+    assert requests[1].full_url == "http://example/users/73"
+    assert "/users/1" not in requests[1].full_url
+    assert module.CAPTURED_IDENTIFIERS == {"user_id": 73}
+
+
+def test_generated_runtime_dependency_fails_without_created_identifier(
+    tmp_path,
+) -> None:
+    creator = RuntimeExecutionTarget(
+        test_case_id="TC-CREATE-ACCOUNT",
+        route="/accounts",
+        http_method="POST",
+        expected_http_status=201,
+        request_payload={"name": "Primary"},
+        executable=True,
+    )
+    dependent = RuntimeExecutionTarget(
+        test_case_id="TC-GET-ACCOUNT",
+        route="/accounts/{account_id}",
+        http_method="GET",
+        expected_http_status=200,
+        path_parameters={"account_id": 1},
+        executable=True,
+    )
+    result = TestFileBuilder().build(
+        [creator, dependent],
+        workspace=tmp_path,
+        base_url="http://example",
+    )
+    spec = importlib.util.spec_from_file_location(
+        "generated_runtime_missing_identifier_test", result.test_file
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    module.urlopen = Mock(return_value=Mock(
+        status=201,
+        read=Mock(return_value=b'{"name":"Primary"}'),
+    ))
+
+    getattr(module, result.executable[0].function_name)()
+    with pytest.raises(AssertionError, match="account_id"):
+        getattr(module, result.executable[1].function_name)()
 
 
 def test_pytest_runner_captures_machine_readable_result(tmp_path) -> None:
@@ -292,6 +420,39 @@ def test_runtime_plan_filters_mixed_targets_by_requested_ids(tmp_path) -> None:
 
     assert [target.test_case_id for target in executable] == ["TC-RUN"]
     assert [failure["test_case_id"] for failure in failures] == ["TC-SKIP"]
+
+
+def test_runtime_selection_includes_resource_creation_prerequisite() -> None:
+    targets = [
+        RuntimeExecutionTarget(
+            test_case_id="TC-CREATE",
+            route="/users",
+            http_method="POST",
+            expected_http_status=201,
+            executable=True,
+        ),
+        RuntimeExecutionTarget(
+            test_case_id="TC-DEPENDENT",
+            route="/users/{user_id}",
+            http_method="GET",
+            expected_http_status=200,
+            path_parameters={"user_id": 1},
+            executable=True,
+        ),
+        RuntimeExecutionTarget(
+            test_case_id="TC-UNRELATED",
+            route="/health",
+            http_method="GET",
+            expected_http_status=200,
+            executable=True,
+        ),
+    ]
+
+    selected = RuntimeValidationService._include_runtime_prerequisites(
+        targets, {"TC-DEPENDENT"}
+    )
+
+    assert selected == {"TC-CREATE", "TC-DEPENDENT"}
 
 
 def test_report_generator_counts_all_runtime_outcomes() -> None:

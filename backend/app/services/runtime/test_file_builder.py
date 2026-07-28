@@ -19,8 +19,51 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 RESULT_DIRECTORY = Path({{ result_directory }})
+CAPTURED_IDENTIFIERS = {}
 
-def _execute(case_id, method, url, payload, expected_status, expected_body):
+def _find_identifier(value, parameter):
+    if isinstance(value, dict):
+        direct = value.get(parameter)
+        if isinstance(direct, (str, int)) and not isinstance(direct, bool):
+            return direct
+        resource = parameter[:-3] if parameter.endswith("_id") else parameter
+        nested_resource = value.get(resource)
+        if isinstance(nested_resource, dict):
+            nested_id = nested_resource.get("id")
+            if isinstance(nested_id, (str, int)) and not isinstance(nested_id, bool):
+                return nested_id
+        for nested in value.values():
+            found = _find_identifier(nested, parameter)
+            if found is not None:
+                return found
+        fallback = value.get("id")
+        if isinstance(fallback, (str, int)) and not isinstance(fallback, bool):
+            return fallback
+    elif isinstance(value, list):
+        for nested in value:
+            found = _find_identifier(nested, parameter)
+            if found is not None:
+                return found
+    return None
+
+def _resolve_url(url_template, path_parameters, dependency_parameters):
+    url = url_template
+    for key, fallback in path_parameters.items():
+        value = fallback
+        if key in dependency_parameters:
+            if key not in CAPTURED_IDENTIFIERS:
+                raise AssertionError(
+                    f"Prerequisite response did not provide identifier {key!r}"
+                )
+            value = CAPTURED_IDENTIFIERS[key]
+        url = url.replace("{" + str(key) + "}", str(value))
+    return url
+
+def _execute(
+    case_id, method, url_template, path_parameters, dependency_parameters,
+    capture_parameters, payload, expected_status, expected_body,
+):
+    url = _resolve_url(url_template, path_parameters, dependency_parameters)
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     request = Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
     started = __import__("time").perf_counter()
@@ -36,6 +79,11 @@ def _execute(case_id, method, url, payload, expected_status, expected_body):
         parsed = json.loads(raw) if raw else None
     except json.JSONDecodeError:
         parsed = raw
+    if 200 <= status < 300:
+        for parameter in capture_parameters:
+            identifier = _find_identifier(parsed, parameter)
+            if identifier is not None:
+                CAPTURED_IDENTIFIERS[parameter] = identifier
     actual = {"status_code": status, "body": parsed}
     (RESULT_DIRECTORY / f"{case_id}.json").write_text(
         json.dumps({"actual_result": actual, "execution_time_ms": duration_ms}),
@@ -48,7 +96,10 @@ def _execute(case_id, method, url, payload, expected_status, expected_body):
 {% for test in tests %}
 def {{ test.function_name }}():
     _execute(
-        {{ test.case_id }}, {{ test.method }}, {{ test.url }},
+        {{ test.case_id }}, {{ test.method }}, {{ test.url_template }},
+        json.loads({{ test.path_parameters_json }}),
+        json.loads({{ test.dependency_parameters_json }}),
+        json.loads({{ test.capture_parameters_json }}),
         json.loads({{ test.payload_json }}) if {{ test.has_payload }} else None,
         {{ test.expected_status }},
         json.loads({{ test.expected_body_json }}) if {{ test.has_expected_body }} else None,
@@ -87,7 +138,7 @@ class TestFileBuilder:
     ) -> TestBuildResult:
         result_directory = workspace / "runtime-results"
         result_directory.mkdir(parents=True, exist_ok=True)
-        compiled, executable, rejected = [], [], []
+        candidates, rejected = [], []
         used_names: set[str] = set()
         for case in test_cases:
             case_id = (
@@ -100,16 +151,40 @@ class TestFileBuilder:
                 continue
             name = self._function_name(case_id, used_names)
             used_names.add(name)
+            candidates.append({
+                "function_name": name,
+                "case_id_value": case_id,
+                "specification": specification,
+            })
+        ordered_candidates = self._resolve_dependencies(candidates)
+        compiled, executable = [], []
+        for candidate in ordered_candidates:
+            specification = candidate["specification"]
+            name = candidate["function_name"]
+            case_id = candidate["case_id_value"]
             compiled.append({
                 "function_name": name,
                 "case_id": repr(name),
                 "method": repr(specification["method"]),
-                "url": repr(specification["url"]),
+                "url_template": repr(specification["url_template"]),
+                "path_parameters_json": repr(json.dumps(
+                    specification["path_parameters"]
+                )),
+                "dependency_parameters_json": repr(json.dumps(
+                    specification["dependency_parameters"]
+                )),
+                "capture_parameters_json": repr(json.dumps(
+                    specification["capture_parameters"]
+                )),
                 "payload_json": repr(json.dumps(specification["payload"])),
                 "has_payload": repr(specification["payload"] is not None),
                 "expected_status": specification["expected_status"],
-                "expected_body_json": repr(json.dumps(specification["expected_body"])),
-                "has_expected_body": repr(specification["expected_body"] is not None),
+                "expected_body_json": repr(json.dumps(
+                    specification["expected_body"]
+                )),
+                "has_expected_body": repr(
+                    specification["expected_body"] is not None
+                ),
             })
             executable.append(ExecutableTest(
                 case_id=case_id,
@@ -180,6 +255,14 @@ class TestFileBuilder:
         return {
             "method": method.upper(),
             "url": base_url.rstrip("/") + route,
+            "url_template": base_url.rstrip("/") + (
+                trace.get("route")
+                or trace.get("endpoint")
+                or route_reference.get("route")
+            ) + (
+                f"?{urlencode(query)}" if query is not None else ""
+            ),
+            "path_parameters": path_parameters,
             "payload": payload,
             "expected_status": expected_status,
             "expected_body": trace.get("expected_response"),
@@ -199,22 +282,92 @@ class TestFileBuilder:
             "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
         }:
             return None, "A supported prepared HTTP method is required"
+        route_template = route
+        resolved_route = route
         for key, value in case.path_parameters.items():
-            route = route.replace("{" + str(key) + "}", str(value))
-        if re.search(r"\{[^{}]+\}", route):
+            resolved_route = resolved_route.replace(
+                "{" + str(key) + "}", str(value)
+            )
+        if re.search(r"\{[^{}]+\}", resolved_route):
             return None, "Prepared route parameters are incomplete"
         if case.expected_http_status is None:
             return None, "A prepared expected HTTP status is required"
         if case.query_parameters:
             from urllib.parse import urlencode
-            route = f"{route}?{urlencode(case.query_parameters)}"
+            query = urlencode(case.query_parameters)
+            route_template = f"{route_template}?{query}"
+            resolved_route = f"{resolved_route}?{query}"
         return {
             "method": method.upper(),
-            "url": base_url.rstrip("/") + route,
+            "url": base_url.rstrip("/") + resolved_route,
+            "url_template": base_url.rstrip("/") + route_template,
+            "path_parameters": dict(case.path_parameters),
             "payload": case.request_payload,
             "expected_status": case.expected_http_status,
             "expected_body": case.expected_response,
         }, None
+
+    @staticmethod
+    def _resolve_dependencies(
+        candidates: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Attach resource-ID dependencies and return a stable topological order."""
+        dependencies: dict[int, list[int]] = {
+            index: [] for index in range(len(candidates))
+        }
+        for candidate in candidates:
+            specification = candidate["specification"]
+            specification["dependency_parameters"] = []
+            specification["capture_parameters"] = []
+
+        for dependent_index, dependent in enumerate(candidates):
+            specification = dependent["specification"]
+            template = specification["url_template"].split("?", 1)[0]
+            for parameter in re.findall(r"\{([^{}:]+)(?::[^{}]+)?\}", template):
+                collection_url = template.split(
+                    "{" + parameter, 1
+                )[0].rstrip("/")
+                creator_index = next(
+                    (
+                        index
+                        for index, candidate in enumerate(candidates)
+                        if index != dependent_index
+                        and candidate["specification"]["method"] == "POST"
+                        and candidate["specification"]["url_template"].split(
+                            "?", 1
+                        )[0].rstrip("/") == collection_url
+                    ),
+                    None,
+                )
+                if creator_index is None:
+                    continue
+                specification["dependency_parameters"].append(parameter)
+                creator_specification = candidates[
+                    creator_index
+                ]["specification"]
+                if parameter not in creator_specification["capture_parameters"]:
+                    creator_specification["capture_parameters"].append(parameter)
+                dependencies[dependent_index].append(creator_index)
+
+        ordered_indices: list[int] = []
+        visiting: set[int] = set()
+        visited: set[int] = set()
+
+        def visit(index: int) -> None:
+            if index in visited:
+                return
+            if index in visiting:
+                return
+            visiting.add(index)
+            for prerequisite in dependencies[index]:
+                visit(prerequisite)
+            visiting.remove(index)
+            visited.add(index)
+            ordered_indices.append(index)
+
+        for index in range(len(candidates)):
+            visit(index)
+        return [candidates[index] for index in ordered_indices]
 
     @staticmethod
     def _function_name(case_id: str, used: set[str]) -> str:
