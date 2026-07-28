@@ -66,6 +66,9 @@ def _get_structured_output_client(
             tokens_per_minute=settings.groq_tokens_per_minute,
             requests_per_minute=settings.groq_requests_per_minute,
             token_reserve=settings.llm_token_preflight_reserve,
+            completion_estimation_safety_margin=(
+                settings.stage3_completion_estimation_safety_margin
+            ),
         )
     if (
         settings.cerebras_api_key is not None
@@ -83,6 +86,9 @@ def _get_structured_output_client(
             tokens_per_minute=settings.cerebras_tokens_per_minute,
             requests_per_minute=settings.cerebras_requests_per_minute,
             token_reserve=settings.llm_token_preflight_reserve,
+            completion_estimation_safety_margin=(
+                settings.stage3_completion_estimation_safety_margin
+            ),
         )
     primary = providers.get(settings.primary_llm_provider)
     if primary is None:

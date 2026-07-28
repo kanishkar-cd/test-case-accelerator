@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 import re
 from typing import Any
@@ -61,6 +62,25 @@ class RuntimePreparationService:
         ]
         reference = references[0] if references else {}
         endpoint = self._exact_endpoint(trace, endpoints)
+        if endpoint is not None and not self._targets_http_endpoint(
+            trace, endpoint
+        ):
+            endpoint = None
+        if endpoint is None:
+            issue = RuntimePreparationIssue(
+                test_case_id=case.id,
+                code="non_http_test",
+                message=(
+                    "Test does not target a Stage 3 HTTP endpoint and is not "
+                    "eligible for HTTP runtime validation"
+                ),
+            )
+            return RuntimeExecutionTarget(
+                test_case_id=case.id,
+                executable=False,
+                traceability=trace,
+                issues=[issue],
+            )
         source = endpoint or {}
 
         # Stage 3 endpoint metadata is authoritative; traceability is fallback.
@@ -96,8 +116,8 @@ class RuntimePreparationService:
             or self._text(trace.get("response_model"))
         )
         payload = self._first(
-            source,
             trace,
+            source,
             reference,
             keys=("request_payload", "request_example", "body"),
         )
@@ -191,6 +211,32 @@ class RuntimePreparationService:
             executable=executable,
             traceability=trace,
             issues=issues,
+        )
+
+    @staticmethod
+    def _targets_http_endpoint(
+        trace: dict[str, Any],
+        endpoint: dict[str, Any],
+    ) -> bool:
+        explicit_symbol = RuntimePreparationService._text(
+            trace.get("symbol")
+        )
+        if explicit_symbol is not None:
+            return endpoint.get("handler") == explicit_symbol
+        if trace.get("route"):
+            return endpoint.get("route") == trace.get("route")
+        return any(
+            isinstance(reference, dict)
+            and reference.get("route") == endpoint.get("route")
+            and (
+                reference.get("handler") is None
+                or reference.get("handler") == endpoint.get("handler")
+            )
+            for reference in (
+                trace.get("api_routes", [])
+                if isinstance(trace.get("api_routes"), list)
+                else []
+            )
         )
 
     @staticmethod
@@ -314,10 +360,10 @@ class RuntimePreparationService:
     @staticmethod
     def _status(value: Any) -> int | None:
         if isinstance(value, list):
-            values = {
+            values = sorted({
                 RuntimePreparationService._status(item) for item in value
-            } - {None}
-            return values.pop() if len(values) == 1 else None
+            } - {None})
+            return values[0] if values else None
         if isinstance(value, bool):
             return None
         if isinstance(value, int) and 100 <= value <= 599:
@@ -325,6 +371,46 @@ class RuntimePreparationService:
         if isinstance(value, str) and value.isdigit():
             parsed = int(value)
             return parsed if 100 <= parsed <= 599 else None
+        return None
+
+    @classmethod
+    def _statuses(cls, value: Any) -> list[int]:
+        values = value if isinstance(value, list) else [value]
+        return sorted({
+            status
+            for item in values
+            if (status := cls._status(item)) is not None
+        })
+
+    @classmethod
+    def _status_candidates(
+        cls,
+        sources: tuple[dict[str, Any], ...],
+        keys: tuple[str, ...],
+    ) -> list[int]:
+        for source in sources:
+            for key in keys:
+                statuses = cls._statuses(source.get(key))
+                if statuses:
+                    return statuses
+        return []
+
+    @staticmethod
+    def _select_status(
+        statuses: list[int],
+        preferred: tuple[int, ...],
+        ranges: tuple[tuple[int, int], ...],
+    ) -> int | None:
+        for status in preferred:
+            if status in statuses:
+                return status
+        for minimum, maximum in ranges:
+            ranged = [
+                status for status in statuses
+                if minimum <= status <= maximum
+            ]
+            if ranged:
+                return min(ranged)
         return None
 
     @classmethod
@@ -336,15 +422,13 @@ class RuntimePreparationService:
         reference: dict[str, Any],
     ) -> int | None:
         explicit = cls._status(cls._first(
-            endpoint,
             trace,
             reference,
+            endpoint,
             keys=(
                 "expected_http_status",
                 "expected_status",
                 "status_code",
-                "success_status_code",
-                "status_codes",
             ),
         ))
         if explicit is not None:
@@ -369,14 +453,43 @@ class RuntimePreparationService:
             return mapped_statuses.pop()
 
         category = case.category.value
-        candidates = (
-            endpoint.get("success_status_codes", [])
-            if category == "positive"
-            else endpoint.get("error_status_codes", [])
-            if category in {"negative", "security", "exception/integration"}
-            else []
+        sources = (endpoint, trace, reference)
+        if category in {"positive", "boundary"}:
+            candidates = cls._status_candidates(
+                sources,
+                ("success_status_code", "success_status_codes"),
+            )
+            selected = cls._select_status(
+                candidates,
+                preferred=(200, 201),
+                ranges=((200, 299),),
+            )
+            return selected or cls._default_http_status(endpoint)
+        if category in {"negative", "security", "exception/integration"}:
+            candidates = cls._status_candidates(
+                sources,
+                ("error_status_code", "error_status_codes"),
+            )
+            selected = cls._select_status(
+                candidates,
+                preferred=(400, 401, 403, 404),
+                ranges=((400, 499), (500, 599)),
+            )
+            return selected or cls._default_http_status(endpoint)
+        candidates = cls._status_candidates(
+            sources,
+            ("status_code", "status_codes"),
         )
-        return cls._status(candidates)
+        return cls._status(candidates) or cls._default_http_status(endpoint)
+
+    @staticmethod
+    def _default_http_status(endpoint: dict[str, Any]) -> int | None:
+        method = RuntimePreparationService._text(endpoint.get("method"))
+        if method and method.upper() in {
+            "GET", "POST", "PUT", "PATCH", "DELETE"
+        }:
+            return 200
+        return None
 
     @staticmethod
     def _parameters(value: Any) -> tuple[dict[str, Any], set[str]]:
@@ -450,10 +563,8 @@ class RuntimePreparationService:
             return None
 
         examples = schema.get("examples", [])
-        if isinstance(examples, list) and len(examples) == 1:
+        if isinstance(examples, list) and examples:
             return deepcopy(examples[0])
-        if examples:
-            return None
 
         fields = schema.get("fields")
         if not isinstance(fields, list):
@@ -465,16 +576,59 @@ class RuntimePreparationService:
             ):
                 return None
             field_examples = field.get("examples", [])
-            if isinstance(field_examples, list) and len(field_examples) == 1:
+            if isinstance(field_examples, list) and field_examples:
                 result[field["name"]] = deepcopy(field_examples[0])
-            elif field_examples:
-                return None
             elif field.get("has_default") is True:
                 result[field["name"]] = deepcopy(field.get("default"))
             elif field.get("required", True):
-                return None
+                synthesized = RuntimePreparationService._synthesized_value(
+                    field.get("type")
+                )
+                if synthesized is _UNRESOLVED:
+                    return None
+                result[field["name"]] = synthesized
         return result
+
+    @staticmethod
+    def _synthesized_value(field_type: Any) -> Any:
+        if not isinstance(field_type, str) or not field_type.strip():
+            return _UNRESOLVED
+        value = field_type.strip()
+        normalized = value.casefold().replace("typing.", "")
+
+        literal = re.search(r"\bliteral\s*\[(.*)\]\s*$", value, re.I)
+        if literal:
+            try:
+                members = ast.literal_eval(f"[{literal.group(1)}]")
+            except (SyntaxError, ValueError):
+                return _UNRESOLVED
+            return deepcopy(members[0]) if members else _UNRESOLVED
+
+        if re.search(r"\bemailstr\b", normalized):
+            return "user@example.com"
+        if re.search(r"\buuid\b", normalized):
+            return "00000000-0000-0000-0000-000000000001"
+        if re.search(r"\bdatetime\b", normalized):
+            return "2026-01-01T00:00:00Z"
+        if re.search(r"\bdate\b", normalized):
+            return "2026-01-01"
+        if re.search(r"\b(?:list|sequence|set|tuple)\s*(?:\[|$)", normalized):
+            return []
+        if re.search(r"\b(?:dict|mapping)\s*(?:\[|$)", normalized):
+            return {}
+        if re.search(r"\bbool\b", normalized):
+            return True
+        if re.search(r"\bfloat\b", normalized):
+            return 1.0
+        if re.search(r"\bint\b", normalized):
+            return 1
+        if re.search(r"\bstr\b", normalized):
+            return "example"
+        return _UNRESOLVED
 
     @staticmethod
     def _text(value: Any) -> str | None:
         return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+_UNRESOLVED = object()

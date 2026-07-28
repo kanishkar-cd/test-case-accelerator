@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
@@ -582,6 +583,7 @@ class TestGenerationAgent:
         target_symbols: list[str] = []
         target_files: set[str] = set()
         feedback = []
+        feedback_before_reduction = []
         for action in actions:
             case_id = action.get("test_case_id")
             case = cases_by_id.get(case_id, {})
@@ -618,16 +620,45 @@ class TestGenerationAgent:
             missing_coverage = action.get("coverage_requirement")
             if missing_coverage is None and action.get("action") == "ADD":
                 missing_coverage = action.get("category")
-            feedback.append({
+            feedback_item = {
                 key: value for key, value in {
                     "failed_test_id": case_id,
                     "verification_status": result.get("status"),
                     "failure_reason": failure_reasons,
-                    "verification_evidence": evidence,
                     "missing_coverage": missing_coverage,
                     "target_symbol": symbol,
                 }.items() if value not in (None, [], "")
+            }
+            feedback_before_reduction.append({
+                **feedback_item,
+                **(
+                    {"verification_evidence": evidence}
+                    if evidence
+                    else {}
+                ),
             })
+            feedback.append(feedback_item)
+
+        feedback_before_bytes = len(json.dumps(
+            feedback_before_reduction,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8"))
+        feedback_after_bytes = len(json.dumps(
+            feedback,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8"))
+        bytes_saved = feedback_before_bytes - feedback_after_bytes
+        logger.info(
+            "Regeneration feedback reduction "
+            "before_bytes=%d after_bytes=%d bytes_saved=%d "
+            "estimated_tokens_saved=%d",
+            feedback_before_bytes,
+            feedback_after_bytes,
+            bytes_saved,
+            math.ceil(bytes_saved / 4),
+        )
 
         targets = [
             target for target in payload.get("test_targets", [])

@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from app.agents.code_understanding.agent import CodeUnderstandingResult
 from app.agents.code_understanding.client import (
@@ -19,6 +19,7 @@ from app.core.config import (
     validate_llm_provider_configuration,
 )
 from app.dependencies.code_understanding import get_code_understanding_agent
+from app.schemas.test_case import TestCaseBatch as CaseBatch
 
 
 def test_structured_output_client_returns_parsed_response() -> None:
@@ -79,6 +80,110 @@ def test_structured_output_client_rejects_invalid_json() -> None:
         )
 
 
+def _valid_structured_test_case(case_id: str) -> dict:
+    return {
+        "id": case_id,
+        "title": f"Case {case_id}",
+        "description": "Validate behavior",
+        "category": "positive",
+        "priority": "high",
+        "severity": "major",
+        "preconditions": [],
+        "steps": ["Invoke target"],
+        "expected_results": ["Target succeeds"],
+        "requirement_ids": [],
+        "business_rule_ids": [],
+        "traceability": None,
+    }
+
+
+def _structured_batch_client(test_cases: list[object]):
+    sdk_client = Mock()
+    sdk_client.chat.completions.create.return_value = Mock(
+        choices=[Mock(
+            message=Mock(content=__import__("json").dumps({
+                "test_cases": test_cases,
+            })),
+            finish_reason="stop",
+        )],
+    )
+    return GroqStructuredOutputClient(
+        sdk_client, "configured-model"
+    ), sdk_client
+
+
+def test_test_case_batch_removes_empty_string_padding(caplog) -> None:
+    first = _valid_structured_test_case("TC-1")
+    second = _valid_structured_test_case("TC-2")
+    client, _ = _structured_batch_client([first, "", second])
+
+    result = client.generate_structured(
+        system_prompt="system",
+        user_prompt="user",
+        response_model=CaseBatch,
+    )
+
+    assert [case.model_dump() for case in result.test_cases] == [first, second]
+    assert "removed_element_count=1" in caplog.text
+    assert "empty_string" in caplog.text
+
+
+def test_test_case_batch_removes_null_padding(caplog) -> None:
+    valid = _valid_structured_test_case("TC-1")
+    client, _ = _structured_batch_client([None, valid, None])
+
+    result = client.generate_structured(
+        system_prompt="system",
+        user_prompt="user",
+        response_model=CaseBatch,
+    )
+
+    assert [case.model_dump() for case in result.test_cases] == [valid]
+    assert "removed_element_count=2" in caplog.text
+    assert "null" in caplog.text
+
+
+def test_test_case_batch_preserves_valid_dictionaries() -> None:
+    valid = _valid_structured_test_case("TC-1")
+    client, _ = _structured_batch_client([valid])
+
+    result = client.generate_structured(
+        system_prompt="system",
+        user_prompt="user",
+        response_model=CaseBatch,
+    )
+
+    assert result.test_cases[0].model_dump() == valid
+
+
+@pytest.mark.parametrize("invalid_item", [7, True, "padding", []])
+def test_test_case_batch_rejects_unexpected_element_types(
+    invalid_item,
+) -> None:
+    client, _ = _structured_batch_client([
+        _valid_structured_test_case("TC-1"),
+        invalid_item,
+    ])
+
+    with pytest.raises(MalformedStructuredResponseError):
+        client.generate_structured(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=CaseBatch,
+        )
+
+
+def test_test_case_batch_rejects_malformed_dictionary() -> None:
+    client, _ = _structured_batch_client([{"id": "TC-incomplete"}])
+
+    with pytest.raises(MalformedStructuredResponseError):
+        client.generate_structured(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=CaseBatch,
+        )
+
+
 def test_structured_output_client_reports_token_truncation(caplog) -> None:
     sdk_client = Mock()
     sdk_client.chat.completions.create.return_value = Mock(
@@ -133,7 +238,8 @@ def _stage3_budget_client(estimated_tokens: int):
         choices=[Mock(
             message=Mock(content=parsed.model_dump_json()),
             finish_reason="stop",
-        )]
+        )],
+        usage=Mock(completion_tokens=800),
     )
     client = GroqStructuredOutputClient(
         sdk_client, "configured-model", max_completion_tokens=2_000
@@ -160,6 +266,9 @@ def test_stage3_output_budget_safe_logs_telemetry(caplog) -> None:
     assert "schema_tokens=" in caplog.text
     assert "remaining_completion_budget=1000" in caplog.text
     assert "provider_completion_limit=2000" in caplog.text
+    assert "actual_completion_tokens=800" in caplog.text
+    assert "estimation_error_tokens=200" in caplog.text
+    assert "percentage_error=25.00" in caplog.text
 
 
 def test_stage3_output_budget_warns_above_eighty_percent(caplog) -> None:
@@ -191,6 +300,86 @@ def test_stage3_output_budget_fails_before_provider_when_exceeded() -> None:
         )
 
     sdk_client.chat.completions.create.assert_not_called()
+
+
+class _FlatCompletionModel(BaseModel):
+    summary: str
+    count: int
+
+
+class _NestedCompletionItem(BaseModel):
+    name: str
+    details: dict[str, str]
+
+
+class _NestedCompletionModel(BaseModel):
+    summary: str
+    groups: list[list[_NestedCompletionItem]]
+
+
+def _completion_estimate(
+    file_count: int,
+    *,
+    response_model: type[BaseModel] = _FlatCompletionModel,
+    prompt_tokens: int = 8_000,
+    safety_margin: float = 0.2,
+) -> int:
+    client = GroqStructuredOutputClient(
+        Mock(),
+        "configured-model",
+        completion_estimation_safety_margin=safety_margin,
+    )
+    schema = response_model.model_json_schema()
+    schema_tokens = client._estimate_tokens(
+        "", "", __import__("json").dumps(schema, separators=(",", ":"))
+    )
+    return client._estimate_expected_completion_tokens(
+        response_model=response_model,
+        context=SimpleNamespace(files=[object()] * file_count),
+        schema_tokens=schema_tokens,
+        prompt_tokens=prompt_tokens,
+    )
+
+
+def test_stage3_completion_estimate_scales_for_small_repository() -> None:
+    estimate = _completion_estimate(2)
+
+    assert 512 < estimate < 1_500
+
+
+def test_stage3_completion_estimate_scales_for_medium_repository() -> None:
+    small = _completion_estimate(2)
+    medium = _completion_estimate(25)
+
+    assert small < medium < 3_500
+
+
+def test_stage3_completion_estimate_scales_for_large_repository() -> None:
+    medium = _completion_estimate(25)
+    large = _completion_estimate(100)
+
+    assert medium < large < 10_000
+
+
+def test_stage3_completion_estimate_accounts_for_nested_response_models() -> None:
+    flat = _completion_estimate(5, response_model=_FlatCompletionModel)
+    nested = _completion_estimate(5, response_model=_NestedCompletionModel)
+
+    assert nested > flat
+
+
+def test_stage3_completion_prompt_contribution_is_capped() -> None:
+    moderate_prompt = _completion_estimate(5, prompt_tokens=16_384)
+    very_large_prompt = _completion_estimate(5, prompt_tokens=1_000_000)
+
+    assert very_large_prompt == moderate_prompt
+
+
+def test_stage3_completion_estimate_applies_configurable_safety_margin() -> None:
+    without_margin = _completion_estimate(10, safety_margin=0)
+    with_margin = _completion_estimate(10, safety_margin=0.25)
+
+    assert with_margin == pytest.approx(without_margin * 1.25, abs=1)
 
 
 def test_rolling_window_exhaustion_routes_to_fallback_without_live_request() -> None:

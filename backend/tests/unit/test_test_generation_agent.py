@@ -692,7 +692,9 @@ def test_optimization_regeneration_uses_minimal_context_and_valid_batch(
     assert "generated_cases=1" in caplog.text
 
 
-def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback() -> None:
+def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback(
+    caplog,
+) -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch.model_validate(
         {"test_cases": [_case(id="TC-2")]}
@@ -779,7 +781,7 @@ def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback() ->
     for expected in (
         "Repair each failed or partially verified test",
         "TC-2", "Failed", "Expected conflict was not asserted",
-        "duplicate guard", "duplicate name", "create_project",
+        "duplicate name", "create_project",
         "create_project(data: ProjectCreate)", "empty name",
         "ProjectCreate", "/projects", "projects.py",
     ):
@@ -787,9 +789,55 @@ def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback() ->
     for omitted in (
         "OMIT_REPOSITORY_SUMMARY", "OMIT_FAILED_TEST_BODY",
         "OMIT_UNRELATED_FILE", "list_users", "/users",
+        "verification_evidence", "duplicate guard",
     ):
         assert omitted not in prompt
     assert len(prompt) < 3_000
+    assert "Regeneration feedback reduction" in caplog.text
+    assert "before_bytes=" in caplog.text
+    assert "after_bytes=" in caplog.text
+    assert "bytes_saved=" in caplog.text
+    assert "estimated_tokens_saved=" in caplog.text
+
+
+def test_regeneration_context_removes_evidence_and_keeps_required_feedback() -> None:
+    payload = {
+        "regeneration_plan": {
+            "actions": [{
+                "action": "UPDATE",
+                "test_case_id": "TC-7",
+                "target_symbol": "create_project",
+                "coverage_requirement": "duplicate name",
+            }],
+        },
+        "test_cases_to_improve": [_case(id="TC-7")],
+        "regeneration_verification": {
+            "results": [{
+                "test_case_id": "TC-7",
+                "status": "Failed",
+                "evidence": [{
+                    "file": "projects.py",
+                    "symbol": "create_project",
+                    "detail": "large raw evidence object",
+                }],
+                "findings": [{
+                    "status": "Failed",
+                    "detail": "Expected conflict was not asserted",
+                }],
+            }],
+        },
+    }
+
+    context = GenerationAgent._regeneration_context(payload)
+
+    assert context["feedback"] == [{
+        "failed_test_id": "TC-7",
+        "verification_status": "Failed",
+        "failure_reason": ["Expected conflict was not asserted"],
+        "missing_coverage": "duplicate name",
+        "target_symbol": "create_project",
+    }]
+    assert "verification_evidence" not in context["feedback"][0]
 
 
 def test_generation_prompt_selects_only_related_grounding() -> None:

@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     cerebras_tokens_per_minute: int = Field(default=60_000, gt=0)
     cerebras_requests_per_minute: int = Field(default=30, gt=0)
     llm_token_preflight_reserve: int = Field(default=256, ge=0)
+    stage3_completion_estimation_safety_margin: float = Field(
+        default=0.2, ge=0, le=1
+    )
     code_understanding_max_file_characters: int = Field(default=2_500, gt=0)
     code_understanding_max_total_characters: int = Field(default=10_000, gt=0)
     test_verification_max_provider_attempts: int = Field(default=3, ge=1, le=5)

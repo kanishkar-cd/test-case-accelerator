@@ -208,6 +208,7 @@ class GroqStructuredOutputClient:
         rolling_token_budget: RollingTokenBudget | None = None,
         requests_per_minute: int | None = None,
         reasoning_usage_profile: ReasoningUsageProfile | None = None,
+        completion_estimation_safety_margin: float = 0.2,
     ) -> None:
         self._client = client
         self._model = model
@@ -224,6 +225,13 @@ class GroqStructuredOutputClient:
         self._model_max_output_tokens = model_max_output_tokens
         self._tokens_per_minute = tokens_per_minute
         self._token_reserve = token_reserve
+        if completion_estimation_safety_margin < 0:
+            raise ValueError(
+                "completion_estimation_safety_margin must not be negative"
+            )
+        self._completion_estimation_safety_margin = (
+            completion_estimation_safety_margin
+        )
         self._rolling_token_budget = rolling_token_budget or (
             _shared_token_budget(
                 self._provider_name(), model, tokens_per_minute,
@@ -291,6 +299,7 @@ class GroqStructuredOutputClient:
             context is not None
             and getattr(context, "dependency_run_id", None) is not None
         )
+        estimated_completion_tokens: int | None = None
         if is_stage3:
             estimated_completion_tokens = (
                 self._estimate_expected_completion_tokens(
@@ -533,6 +542,24 @@ class GroqStructuredOutputClient:
                 reservation, actual_tokens or estimated_total_tokens
             )
         usage = getattr(response, "usage", None)
+        completion_usage = getattr(usage, "completion_tokens", 0)
+        if (
+            is_stage3
+            and estimated_completion_tokens is not None
+            and isinstance(completion_usage, int)
+            and completion_usage > 0
+        ):
+            estimation_error = estimated_completion_tokens - completion_usage
+            percentage_error = estimation_error / completion_usage * 100
+            logger.info(
+                "Stage 3 completion estimate telemetry "
+                "estimated_completion_tokens=%d actual_completion_tokens=%d "
+                "estimation_error_tokens=%d percentage_error=%.2f",
+                estimated_completion_tokens,
+                completion_usage,
+                estimation_error,
+                percentage_error,
+            )
         details = getattr(usage, "completion_tokens_details", None)
         reasoning_tokens = getattr(details, "reasoning_tokens", 0)
         if isinstance(details, dict):
@@ -570,8 +597,36 @@ class GroqStructuredOutputClient:
                 "Structured response truncated due to token limit"
             )
         try:
-            return response_model.model_validate_json(content)
-        except ValidationError as error:
+            parsed_content = json.loads(content)
+            from app.schemas.test_case import TestCaseBatch
+
+            if (
+                response_model is TestCaseBatch
+                and isinstance(parsed_content, dict)
+                and isinstance(parsed_content.get("test_cases"), list)
+            ):
+                sanitized_test_cases = []
+                removed_types = []
+                for item in parsed_content["test_cases"]:
+                    if item is None:
+                        removed_types.append("null")
+                    elif isinstance(item, str) and item == "":
+                        removed_types.append("empty_string")
+                    else:
+                        sanitized_test_cases.append(item)
+                if removed_types:
+                    parsed_content = {
+                        **parsed_content,
+                        "test_cases": sanitized_test_cases,
+                    }
+                    logger.info(
+                        "Structured TestCaseBatch response normalized "
+                        "removed_element_count=%d removed_element_types=%s",
+                        len(removed_types),
+                        sorted(set(removed_types)),
+                    )
+            return response_model.model_validate(parsed_content)
+        except (json.JSONDecodeError, ValidationError) as error:
             logger.error("Invalid raw structured provider response: %s", content)
             logger.error(
                 "Structured response validation metadata provider=%s model=%s "
@@ -605,24 +660,88 @@ class GroqStructuredOutputClient:
         # Conservative tokenizer-independent approximation used only for preflight.
         return max(1, (len(system_prompt) + len(user_prompt) + len(schema) + 3) // 4)
 
-    @staticmethod
     def _estimate_expected_completion_tokens(
+        self,
         *,
         response_model: type[BaseModel],
         context: object,
         schema_tokens: int,
         prompt_tokens: int,
     ) -> int:
-        """Conservatively estimate lean Stage 3 JSON completion size."""
+        """Estimate Stage 3 output from response shape and repository cardinality."""
         files = getattr(context, "files", ()) or ()
-        structural_tokens = len(files) * 48
-        model_fields = len(getattr(response_model, "model_fields", {}))
-        field_tokens = model_fields * 24
-        reasoning_tokens = max(256, prompt_tokens // 5)
-        return max(
-            512,
-            schema_tokens + structural_tokens + field_tokens + reasoning_tokens,
+        properties, arrays, objects, max_depth = self._response_schema_metrics(
+            response_model.model_json_schema()
         )
+        response_shape_tokens = max(
+            64,
+            math.ceil(schema_tokens * 0.25)
+            + properties * 6
+            + arrays * 12
+            + objects * 8
+            + max_depth * 12,
+        )
+        repository_output_tokens = len(files) * 64
+        prompt_reasoning_tokens = min(256, max(0, prompt_tokens // 64))
+        expected_response_tokens = max(
+            512,
+            response_shape_tokens
+            + repository_output_tokens
+            + prompt_reasoning_tokens,
+        )
+        return math.ceil(
+            expected_response_tokens
+            * (1 + self._completion_estimation_safety_margin)
+        )
+
+    @staticmethod
+    def _response_schema_metrics(
+        schema: dict[str, object],
+    ) -> tuple[int, int, int, int]:
+        """Count output-bearing schema structure, including referenced models."""
+        definitions = schema.get("$defs", {})
+        seen_refs: set[str] = set()
+
+        def visit(node: object, depth: int) -> tuple[int, int, int, int]:
+            if not isinstance(node, dict):
+                return 0, 0, 0, depth
+            reference = node.get("$ref")
+            if isinstance(reference, str) and reference.startswith("#/$defs/"):
+                if reference in seen_refs:
+                    return 0, 0, 0, depth
+                seen_refs.add(reference)
+                definition_name = reference.rsplit("/", 1)[-1]
+                if isinstance(definitions, dict):
+                    return visit(definitions.get(definition_name), depth)
+
+            node_type = node.get("type")
+            properties_node = node.get("properties", {})
+            property_count = (
+                len(properties_node) if isinstance(properties_node, dict) else 0
+            )
+            array_count = 1 if node_type == "array" else 0
+            object_count = (
+                1 if node_type == "object" or property_count > 0 else 0
+            )
+            max_depth = depth
+            children: list[object] = []
+            if isinstance(properties_node, dict):
+                children.extend(properties_node.values())
+            if "items" in node:
+                children.append(node["items"])
+            for keyword in ("anyOf", "oneOf", "allOf"):
+                variants = node.get(keyword)
+                if isinstance(variants, list):
+                    children.extend(variants)
+            for child in children:
+                child_metrics = visit(child, depth + 1)
+                property_count += child_metrics[0]
+                array_count += child_metrics[1]
+                object_count += child_metrics[2]
+                max_depth = max(max_depth, child_metrics[3])
+            return property_count, array_count, object_count, max_depth
+
+        return visit(schema, 1)
 
     @staticmethod
     def _raw_error_response(error: BadRequestError) -> object:
