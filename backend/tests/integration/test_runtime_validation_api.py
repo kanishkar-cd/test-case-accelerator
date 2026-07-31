@@ -121,3 +121,48 @@ def test_runtime_validation_report_preserves_preparation_failures(
     )
     assert payload["failed_tests"] == []
     assert payload["skipped_tests"] == ["TC-SKIP"]
+
+
+def test_runtime_validation_report_serializes_http_500_sut_traceback(
+    client, project_factory,
+) -> None:
+    project = project_factory()
+    run_id, source_id = uuid.uuid4(), uuid.uuid4()
+    diagnostic = (
+        "Expected HTTP 404, got 500\n\n"
+        "SUT traceback:\nTraceback (most recent call last):\n"
+        "RuntimeError: observable SUT failure"
+    )
+    report = RuntimeValidationReport(
+        run_id=run_id,
+        project_id=project.id,
+        source_stage_run_id=source_id,
+        status="completed",
+        summary={"passed": 0, "failed": 1, "total": 1, "pass_rate": 0},
+        pass_rate=0,
+        duration_ms=10,
+        failed_tests=["TC-500"],
+        skipped_tests=[],
+        results=[{
+            "test_case_id": "TC-500",
+            "runtime_status": "Failed",
+            "expected_result": {"status_code": 404},
+            "actual_result": {
+                "status_code": 500,
+                "body": "Internal Server Error",
+            },
+            "assertion_failure": diagnostic,
+            "logs": diagnostic,
+            "execution_time_ms": 2,
+        }],
+    )
+    service = Mock()
+    service.get_report.return_value = report
+    app.dependency_overrides[get_runtime_validation_service] = lambda: service
+
+    response = client.get(f"/runtime-validations/{run_id}/report")
+
+    assert response.status_code == 200
+    result = response.json()["results"][0]
+    assert "RuntimeError: observable SUT failure" in result["logs"]
+    assert "RuntimeError: observable SUT failure" in result["assertion_failure"]

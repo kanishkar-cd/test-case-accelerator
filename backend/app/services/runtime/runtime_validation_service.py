@@ -126,6 +126,7 @@ class RuntimeValidationService:
                 source_run=source_run,
                 result=result,
                 openapi_document=lease.document,
+                sut_lease=lease,
                 base_url=base_url,
                 test_case_ids=test_case_ids,
                 timeout_seconds=timeout_seconds,
@@ -159,6 +160,7 @@ class RuntimeValidationService:
         source_run,
         result: dict,
         openapi_document: dict,
+        sut_lease,
         base_url: str,
         test_case_ids: list[str] | None,
         timeout_seconds: int,
@@ -227,9 +229,17 @@ class RuntimeValidationService:
                 timeout_seconds=timeout_seconds,
                 preparation_failures=preparation_failures,
             )
+            has_http_500 = any(
+                self._status_code(item.get("actual_result")) == 500
+                for item in outcome.results
+            )
+            sut_output = sut_lease.captured_output(
+                wait_for_diagnostics=has_http_500
+            )
+            results = self._attach_sut_tracebacks(outcome.results, sut_output)
             self._runtime_runs.complete(
                 run,
-                results=outcome.results,
+                results=results,
                 summary=outcome.summary,
                 duration_ms=outcome.duration_ms,
             )
@@ -240,6 +250,71 @@ class RuntimeValidationService:
                 source_run, str(error), failed_stage="runtime_validation"
             )
             raise
+
+    @classmethod
+    def _attach_sut_tracebacks(
+        cls, results: list[dict], sut_output: list[str]
+    ) -> list[dict]:
+        """Attach captured SUT diagnostics only to HTTP 500 results."""
+        failed = [
+            result for result in results
+            if cls._status_code(result.get("actual_result")) == 500
+        ]
+        if not failed:
+            return results
+
+        traceback = cls._extract_sut_traceback(sut_output)
+        for result in failed:
+            test_case_id = result.get("test_case_id", "unknown")
+            logger.error(
+                "Runtime HTTP 500: test_case_id=%s\nSUT traceback:\n%s",
+                test_case_id,
+                traceback or "(no traceback captured from SUT stdout/stderr)",
+            )
+            if not traceback:
+                continue
+            existing_logs = result.get("logs")
+            diagnostic = f"SUT traceback:\n{traceback}"
+            result["logs"] = (
+                f"{existing_logs.rstrip()}\n\n{diagnostic}"
+                if isinstance(existing_logs, str) and existing_logs.strip()
+                else diagnostic
+            )
+            existing_failure = result.get("assertion_failure")
+            result["assertion_failure"] = (
+                f"{existing_failure.rstrip()}\n\n{diagnostic}"
+                if isinstance(existing_failure, str) and existing_failure.strip()
+                else diagnostic
+            )
+        return results
+
+    @staticmethod
+    def _status_code(actual_result) -> int | None:
+        if not isinstance(actual_result, dict):
+            return None
+        try:
+            return int(actual_result.get("status_code"))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _extract_sut_traceback(output: list[str]) -> str | None:
+        """Return traceback-bearing output while excluding normal startup noise."""
+        markers = (
+            "exception in asgi application",
+            "traceback (most recent call last):",
+        )
+        start = next(
+            (
+                index for index, line in enumerate(output)
+                if any(marker in line.casefold() for marker in markers)
+            ),
+            None,
+        )
+        if start is None:
+            return None
+        traceback = "\n".join(output[start:]).strip()
+        return traceback or None
 
     def retry_pipeline(
         self, source_run_id: uuid.UUID, *, timeout_seconds: int = 120

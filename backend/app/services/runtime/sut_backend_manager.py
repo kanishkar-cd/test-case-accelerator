@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from collections import deque
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -71,13 +72,17 @@ class SUTBackendLease:
         *,
         process: subprocess.Popen[str] | None = None,
         output: deque[str] | None = None,
+        output_activity: threading.Event | None = None,
         command: list[str] | None = None,
         entry_point: ASGIEntryPoint | None = None,
         runtime_environment: _RuntimeEnvironment | None = None,
     ) -> None:
         self.document = document
         self.process = process
-        self.output = output or deque(maxlen=400)
+        # Preserve the exact buffer populated by the process reader thread.
+        # An empty deque is a valid supplied buffer, but is falsey.
+        self.output = output if output is not None else deque(maxlen=400)
+        self._output_activity = output_activity or threading.Event()
         self.command = command or []
         self.entry_point = entry_point
         self.runtime_environment = runtime_environment
@@ -108,6 +113,21 @@ class SUTBackendLease:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    def captured_output(self, *, wait_for_diagnostics: bool = False) -> list[str]:
+        """Return a stable snapshot of merged process stdout and stderr."""
+        if wait_for_diagnostics and self.spawned:
+            # An ASGI server sends the HTTP 500 response before its error logger
+            # necessarily finishes writing the traceback. Wait for a short quiet
+            # period so the reader thread can drain those diagnostic lines.
+            quiet_intervals = 0
+            while quiet_intervals < 3:
+                self._output_activity.clear()
+                if self._output_activity.wait(timeout=0.1):
+                    quiet_intervals = 0
+                else:
+                    quiet_intervals += 1
+        return list(self.output.copy())
 
 
 class SUTBackendManager:
@@ -167,6 +187,14 @@ class SUTBackendManager:
         runtime_source = runtime_environment.source_directory
         try:
             entry = self.detect_entry_point(runtime_source)
+            application_root = entry.file.parent
+            runtime_environment.environment["PYTHONPATH"] = os.pathsep.join(
+                dict.fromkeys([
+                    str(application_root),
+                    str(runtime_source),
+                    runtime_environment.environment.get("PYTHONPATH", ""),
+                ])
+            ).rstrip(os.pathsep)
             self._initialize_database(runtime_environment, entry)
         except Exception:
             runtime_environment.close()
@@ -182,15 +210,10 @@ class SUTBackendManager:
             "8001",
         ]
         output: deque[str] = deque(maxlen=400)
+        output_activity = threading.Event()
         environment = runtime_environment.environment.copy()
-        environment["PYTHONPATH"] = os.pathsep.join(
-            [
-                str(runtime_source),
-                environment.get("PYTHONPATH", ""),
-            ]
-        ).rstrip(os.pathsep)
         options: dict[str, Any] = {
-            "cwd": str(runtime_source),
+            "cwd": str(application_root),
             "env": environment,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -210,7 +233,7 @@ class SUTBackendManager:
             ) from error
         thread = threading.Thread(
             target=self._capture_output,
-            args=(process, output),
+            args=(process, output, output_activity),
             daemon=True,
         )
         thread.start()
@@ -218,6 +241,7 @@ class SUTBackendManager:
             {},
             process=process,
             output=output,
+            output_activity=output_activity,
             command=command,
             entry_point=entry,
             runtime_environment=runtime_environment,
@@ -345,15 +369,36 @@ class SUTBackendManager:
             base = self._sqlalchemy_base(runtime.source_directory)
             assert base is not None
             module, symbol = base
+            model_modules = self._sqlalchemy_model_modules(
+                runtime.source_directory
+            )
             script = (
-                "import importlib; "
+                "import importlib, json; "
+                "from pathlib import Path; "
+                "from sqlalchemy import inspect; "
                 f"importlib.import_module({entry.module!r}); "
                 f"module=importlib.import_module({module!r}); "
+                f"[importlib.import_module(name) for name in {model_modules!r}]; "
                 f"base=getattr(module, {symbol!r}); "
                 "bind=getattr(module, 'engine', None); "
-                "base.metadata.create_all(bind=bind)"
+                "metadata_tables=sorted(base.metadata.tables.keys()); "
+                "url=str(bind.url); "
+                "database=bind.url.database if bind.url.get_backend_name() == 'sqlite' else None; "
+                "database_path=str(Path(database).resolve()) if database and database != ':memory:' else database; "
+                "before=set(inspect(bind).get_table_names()); "
+                "base.metadata.create_all(bind=bind); "
+                "after=sorted(inspect(bind).get_table_names()); "
+                "created=len(set(after)-before); "
+                "assert not metadata_tables or after, "
+                "'SQLAlchemy metadata contains tables but create_all produced zero tables'; "
+                "print('SUT_DB_DIAGNOSTICS=' + json.dumps({"
+                "'engine_url': url, 'database_path': database_path, "
+                "'metadata_tables': metadata_tables, 'database_tables': after, "
+                "'tables_created': created}))"
             )
-            working_directory = runtime.source_directory
+            # Relative SQLite URLs must resolve exactly as they will when the
+            # application is launched by Uvicorn.
+            working_directory = entry.file.parent
         command = [sys.executable, "-c", script]
         try:
             completed = self._command_runner(
@@ -376,9 +421,39 @@ class SUTBackendManager:
                 f"Runtime database initialization failed ({runtime.strategy})"
                 + (f": {output}" if output else "")
             )
+        stdout = (completed.stdout or "").strip()
+        diagnostics = next(
+            (
+                line.removeprefix("SUT_DB_DIAGNOSTICS=")
+                for line in stdout.splitlines()
+                if line.startswith("SUT_DB_DIAGNOSTICS=")
+            ),
+            None,
+        )
+        if diagnostics is not None:
+            details = json.loads(diagnostics)
+            logger.info(
+                "SUT SQLAlchemy database paths initialization=%s "
+                "runtime_application=%s initialization_cwd=%s "
+                "runtime_application_cwd=%s",
+                details.get("database_path"),
+                details.get("database_path"),
+                Path(working_directory).resolve(),
+                entry.file.parent.resolve(),
+            )
+            logger.info(
+                "SUT SQLAlchemy metadata_tables=%s database_tables=%s "
+                "table_count=%s tables_created=%s",
+                details.get("metadata_tables", []),
+                details.get("database_tables", []),
+                len(details.get("database_tables", [])),
+                details.get("tables_created", 0),
+            )
         logger.info(
-            "SUT database initialization completed strategy=%s",
+            "SUT database initialization completed strategy=%s "
+            "injected_database=%s",
             runtime.strategy,
+            Path(runtime.database_url.removeprefix("sqlite:///")).resolve(),
         )
 
     @staticmethod
@@ -419,6 +494,53 @@ class SUTBackendManager:
                 ):
                     return module, node.name
         return None
+
+    @staticmethod
+    def _sqlalchemy_model_modules(source_directory: Path) -> list[str]:
+        """Find modules that declare mapped classes or SQLAlchemy tables."""
+        modules: list[str] = []
+        for path in sorted(source_directory.rglob("*.py")):
+            parsed = SUTBackendManager._parse_python_file(path)
+            if parsed is None:
+                continue
+            tree = parsed[0]
+            declares_model = any(
+                (
+                    isinstance(node, ast.ClassDef)
+                    and any(
+                        (
+                            isinstance(base, ast.Name)
+                            and base.id in {"Base", "DeclarativeBase"}
+                        ) or (
+                            isinstance(base, ast.Attribute)
+                            and base.attr in {"Base", "DeclarativeBase"}
+                        )
+                        for base in node.bases
+                    )
+                ) or (
+                    isinstance(node, (ast.Assign, ast.AnnAssign))
+                    and isinstance(node.value, ast.Call)
+                    and (
+                        (
+                            isinstance(node.value.func, ast.Name)
+                            and node.value.func.id == "Table"
+                        ) or (
+                            isinstance(node.value.func, ast.Attribute)
+                            and node.value.func.attr == "Table"
+                        )
+                    )
+                )
+                for node in tree.body
+            )
+            if not declares_model:
+                continue
+            relative = path.relative_to(source_directory).with_suffix("")
+            parts = list(relative.parts)
+            if parts[-1] == "__init__":
+                parts.pop()
+            if parts:
+                modules.append(".".join(parts))
+        return modules
     @staticmethod
     def _is_declarative_base(call: ast.Call) -> bool:
         function = call.func
@@ -796,12 +918,15 @@ class SUTBackendManager:
 
     @staticmethod
     def _capture_output(
-        process: subprocess.Popen[str], output: deque[str]
+        process: subprocess.Popen[str], output: deque[str],
+        output_activity: threading.Event | None = None,
     ) -> None:
         if process.stdout is None:
             return
         for line in process.stdout:
             output.append(line.rstrip())
+            if output_activity is not None:
+                output_activity.set()
 
     @staticmethod
     def _port_8001_in_use() -> bool:

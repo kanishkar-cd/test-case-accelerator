@@ -1,5 +1,6 @@
 import importlib.util
 import uuid
+from collections import deque
 from unittest.mock import Mock
 
 import pytest
@@ -323,6 +324,147 @@ def test_runtime_validation_service_loads_stage_six_and_persists_results(tmp_pat
     runtime_runs.mark_running.assert_called_once_with(run)
     runtime_runs.complete.assert_called_once()
     execution.execute.assert_called_once()
+
+
+def test_runtime_validation_attaches_sut_traceback_to_http_500(caplog) -> None:
+    results = [{
+        "test_case_id": "TC-500",
+        "runtime_status": "Failed",
+        "actual_result": {"status_code": 500, "body": "Internal Server Error"},
+        "logs": "pytest failure details",
+    }]
+    output = [
+        "INFO: Application startup complete.",
+        "ERROR: Exception in ASGI application",
+        "Traceback (most recent call last):",
+        '  File "app/routers/items.py", line 42, in get_item',
+        "sqlalchemy.exc.OperationalError: no such table: items",
+    ]
+
+    with caplog.at_level("ERROR"):
+        enriched = RuntimeValidationService._attach_sut_tracebacks(
+            results, output
+        )
+
+    assert "pytest failure details" in enriched[0]["logs"]
+    assert "SUT traceback:" in enriched[0]["logs"]
+    assert "OperationalError: no such table: items" in enriched[0]["logs"]
+    assert "SUT traceback:" in enriched[0]["assertion_failure"]
+    assert "OperationalError: no such table: items" in (
+        enriched[0]["assertion_failure"]
+    )
+    assert "OperationalError: no such table: items" in caplog.text
+    assert "Application startup complete" not in enriched[0]["logs"]
+
+
+def test_runtime_validation_does_not_change_successful_result(caplog) -> None:
+    results = [{
+        "test_case_id": "TC-200",
+        "runtime_status": "Passed",
+        "actual_result": {"status_code": 200},
+        "logs": None,
+    }]
+
+    with caplog.at_level("ERROR"):
+        enriched = RuntimeValidationService._attach_sut_tracebacks(
+            results,
+            [
+                "ERROR: Exception in ASGI application",
+                "Traceback (most recent call last):",
+                "RuntimeError: unrelated historical error",
+            ],
+        )
+
+    assert enriched is results
+    assert enriched[0]["logs"] is None
+    assert "Runtime HTTP 500" not in caplog.text
+
+
+def test_runtime_validation_persists_sut_traceback_at_repository_boundary(
+    tmp_path,
+) -> None:
+    runtime_runs, execution = Mock(), Mock()
+    run = Mock(id=uuid.uuid4())
+    runtime_runs.create_run.return_value = run
+    execution.execute.return_value = Mock(
+        results=[{
+            "test_case_id": "TC-500",
+            "runtime_status": "Failed",
+            "expected_result": {"status_code": 404},
+            "actual_result": {"status_code": 500},
+            "assertion_failure": "Expected HTTP 404, got 500",
+            "logs": "Internal Server Error",
+            "execution_time_ms": 1,
+        }],
+        summary={"passed": 0, "failed": 1, "total": 1, "pass_rate": 0},
+        duration_ms=1,
+    )
+    service = RuntimeValidationService(
+        Mock(), Mock(), runtime_runs, Mock(), execution
+    )
+    lease = SUTBackendLease({}, output=deque([
+        "ERROR: Exception in ASGI application",
+        "Traceback (most recent call last):",
+        "RuntimeError: persisted SUT failure",
+    ]))
+
+    service._run_against_backend(
+        project_id=uuid.uuid4(),
+        project_directory=tmp_path,
+        source_run=Mock(id=uuid.uuid4()),
+        result={
+            "quality_optimization": {
+                "optimized_test_suite": [_case().model_dump(mode="json")]
+            }
+        },
+        openapi_document={},
+        sut_lease=lease,
+        base_url=SUT_BASE_URL,
+        test_case_ids=None,
+        timeout_seconds=30,
+    )
+
+    persisted = runtime_runs.complete.call_args.kwargs["results"][0]
+    assert "RuntimeError: persisted SUT failure" in persisted["logs"]
+    assert "RuntimeError: persisted SUT failure" in (
+        persisted["assertion_failure"]
+    )
+
+
+def test_sut_backend_lease_preserves_empty_process_output_buffer() -> None:
+    output = deque(maxlen=400)
+
+    lease = SUTBackendLease({}, output=output)
+    output.append("Traceback (most recent call last):")
+
+    assert lease.output is output
+    assert list(lease.output) == ["Traceback (most recent call last):"]
+
+
+def test_sut_backend_lease_waits_for_delayed_diagnostics() -> None:
+    output = deque(maxlen=400)
+    activity = __import__("threading").Event()
+    process = Mock()
+    process.poll.return_value = None
+    lease = SUTBackendLease(
+        {}, process=process, output=output, output_activity=activity
+    )
+
+    def emit_traceback() -> None:
+        __import__("time").sleep(0.05)
+        output.extend([
+            "ERROR: Exception in ASGI application",
+            "Traceback (most recent call last):",
+            "RuntimeError: delayed failure",
+        ])
+        activity.set()
+
+    thread = __import__("threading").Thread(target=emit_traceback)
+    thread.start()
+    captured = lease.captured_output(wait_for_diagnostics=True)
+    thread.join()
+
+    assert captured[-1] == "RuntimeError: delayed failure"
 
 
 def test_runtime_validation_uses_plan_and_reports_preparation_issues(
