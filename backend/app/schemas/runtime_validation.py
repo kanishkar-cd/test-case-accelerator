@@ -16,7 +16,7 @@ class RuntimeValidationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     code_understanding_run_id: uuid.UUID | None = None
-    base_url: HttpUrl = "http://127.0.0.1:8000"
+    base_url: HttpUrl = "http://127.0.0.1:8001"
     test_case_ids: list[str] | None = None
     timeout_seconds: int = Field(default=120, ge=1, le=1800)
 

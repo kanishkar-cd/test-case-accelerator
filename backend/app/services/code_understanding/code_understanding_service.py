@@ -1143,8 +1143,6 @@ class CodeUnderstandingService:
     ) -> CodeUnderstandingContext:
         files: list[SourceFileContext] = []
         omitted_files: list[str] = []
-        remaining_characters = self._max_total_characters
-
         for discovered_file in sorted(
             discovered_files,
             key=lambda item: item.path,
@@ -1165,19 +1163,9 @@ class CodeUnderstandingService:
                 raise InvalidSourcePathError(
                     f"Discovered file does not exist: {relative_path}"
                 )
-            if remaining_characters == 0:
-                omitted_files.append(relative_path)
-                continue
-
-            character_limit = min(
-                self._max_file_characters,
-                remaining_characters,
-            )
-            content = self._read_bounded(file_path, character_limit)
-            content_truncated = len(content) > character_limit
-            if content_truncated:
-                content = content[:character_limit]
-            remaining_characters -= len(content)
+            # Stage 3A parses complete Python modules. Prompt-era character
+            # limits are intentionally not applied to deterministic analysis.
+            content = file_path.read_text(encoding="utf-8", errors="replace")
 
             files.append(
                 SourceFileContext(
@@ -1188,15 +1176,38 @@ class CodeUnderstandingService:
                     classes=discovered_file.classes or [],
                     functions=discovered_file.functions or [],
                     content=content,
-                    content_truncated=content_truncated,
+                    content_truncated=False,
                 )
             )
+
+        security_findings = []
+        security_repository = getattr(self, "_security_scan_repository", None)
+        security_run = (
+            security_repository.get_latest_by_project_id(project_id)
+            if security_repository is not None else None
+        )
+        if security_run is not None and security_run.status == "completed":
+            security_findings = [
+                {
+                    "id": str(item.id),
+                    "rule_id": item.rule_id,
+                    "severity": item.severity,
+                    "file": item.file,
+                    "line": item.line,
+                    "message": item.message,
+                    "cwe": list(item.cwe or []),
+                    "owasp": list(item.owasp or []),
+                    "metadata": dict(item.semgrep_metadata or {}),
+                }
+                for item in security_run.findings
+            ]
 
         return CodeUnderstandingContext(
             project_id=project_id,
             dependency_run_id=dependency_run_id,
             files=files,
             omitted_files=omitted_files,
+            security_findings=security_findings,
         )
 
     @staticmethod

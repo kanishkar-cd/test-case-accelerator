@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 from collections import Counter
 from typing import Any, Protocol
 
@@ -23,7 +24,7 @@ from app.schemas.test_verification import TestVerificationResult, VerificationSt
 from app.agents.test_generation.coverage_analyzer import CoverageAnalyzer
 from app.agents.test_generation.deduplicator import Deduplicator
 
-QUALITY_EVALUATION_PROMPT_VERSION = "1.0.0"
+QUALITY_EVALUATION_PROMPT_VERSION = "1.1.0"
 QUALITY_EVALUATION_SYSTEM_PROMPT = (
     "Evaluate this test suite for coverage, correctness, traceability, "
     "completeness, boundary coverage, negative testing, security, "
@@ -32,6 +33,7 @@ QUALITY_EVALUATION_SYSTEM_PROMPT = (
     "feedback and identify only cases that need improvement or replacement."
 )
 QUALITY_SCORING_VERSION = "1.0.0"
+logger = logging.getLogger(__name__)
 
 
 class TestQualityEvaluationError(RuntimeError):
@@ -88,22 +90,48 @@ class TestQualityEvaluationAgent:
         evaluation = baseline
         if self._client is not None:
             try:
-                response = self._client.generate_structured(
+                compact_payload = self._compact_llm_payload(
+                    cases, verified, stage3_payload, baseline
+                )
+                full_size = len(json.dumps({
+                    "test_cases": [
+                        case.model_dump(mode="json") for case in cases
+                    ],
+                    "verification": verified.model_dump(mode="json"),
+                    "code_understanding": stage3_payload,
+                    "deterministic_baseline": baseline.model_dump(mode="json"),
+                }, separators=(",", ":")).encode("utf-8"))
+                user_prompt = json.dumps(
+                    compact_payload, separators=(",", ":")
+                )
+                logger.info(
+                    "Stage 6 evaluation prompt reduction before_bytes=%d "
+                    "after_bytes=%d estimated_tokens=%d",
+                    full_size, len(user_prompt.encode("utf-8")),
+                    len(user_prompt.encode("utf-8")) // 4,
+                )
+                capacity_method = getattr(
+                    type(self._client),
+                    "generate_structured_capacity_aware",
+                    None,
+                )
+                method = (
+                    self._client.generate_structured_capacity_aware
+                    if callable(capacity_method)
+                    else self._client.generate_structured
+                )
+                response = method(
                     system_prompt=QUALITY_EVALUATION_SYSTEM_PROMPT,
-                    user_prompt=json.dumps(
-                        {
-                            "test_cases": [
-                                case.model_dump(mode="json") for case in cases
-                            ],
-                            "verification": verified.model_dump(mode="json"),
-                            "code_understanding": stage3_payload,
-                            "deterministic_baseline": baseline.model_dump(mode="json"),
-                        }
-                    ),
+                    user_prompt=user_prompt,
                     response_model=QualityEvaluation,
                 )
                 evaluation = QualityEvaluation.model_validate(response)
-            except Exception:
+            except Exception as error:
+                logger.warning(
+                    "Stage 6 AI evaluation unavailable; using deterministic "
+                    "baseline error=%s",
+                    type(error).__name__,
+                )
                 evaluation = baseline
         dimensions = evaluation.dimension_scores.model_copy(update={
             "coverage": baseline.dimension_scores.coverage,
@@ -136,6 +164,77 @@ class TestQualityEvaluationAgent:
                 )
             }
         )
+
+    @staticmethod
+    def _compact_llm_payload(
+        cases: list[TestCase],
+        verification: TestVerificationResult,
+        stage3: dict[str, Any],
+        baseline: QualityEvaluation,
+    ) -> dict[str, Any]:
+        weak_ids = {
+            *baseline.feedback.improve_test_case_ids,
+            *baseline.feedback.replace_test_case_ids,
+        }
+        compact_cases = [
+            {
+                "id": case.id,
+                "title": case.title,
+                "category": case.category.value,
+                "expected_results": case.expected_results,
+                "traceability": case.traceability,
+            }
+            for case in cases
+            if case.id in weak_ids
+        ]
+        compact_results = [
+            {
+                "test_case_id": result.test_case_id,
+                "status": result.status.value,
+                "findings": [
+                    {
+                        "check": finding.check,
+                        "status": finding.status.value,
+                        "detail": finding.detail,
+                    }
+                    for finding in result.findings
+                    if finding.status != VerificationStatus.VERIFIED
+                ],
+            }
+            for result in verification.results
+            if result.test_case_id in weak_ids
+        ]
+        symbols = {
+            symbol
+            for case in compact_cases
+            for symbol in (
+                (case.get("traceability") or {}).get("symbol"),
+                *((case.get("traceability") or {}).get("symbols", [])),
+            )
+            if symbol
+        }
+        grounding = {
+            "test_targets": [
+                target for target in stage3.get("test_targets", [])
+                if target.get("symbol") in symbols
+            ],
+            "api_endpoints": [
+                endpoint for endpoint in stage3.get("api_endpoints", [])
+                if endpoint.get("handler") in symbols
+            ],
+        }
+        return {
+            "suite_summary": {
+                "total_tests": len(cases),
+                "verification": verification.summary.model_dump(mode="json"),
+            },
+            "weak_test_cases": compact_cases,
+            "failed_verification": compact_results,
+            "relevant_grounding": grounding,
+            "deterministic_baseline": baseline.model_dump(
+                mode="json", exclude={"regeneration_plan"}
+            ),
+        }
 
     @staticmethod
     def _build_regeneration_plan(

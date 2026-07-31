@@ -378,6 +378,10 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
         "architecture": "Layered",
         "test_generation": generation,
         "test_verification": verification,
+        "quality_checkpoint": {
+            "best_score": 75.0,
+            "processing_status": "in_progress",
+        },
     }
     service = Mock()
     service.get_latest_pipeline_state.return_value = {
@@ -407,6 +411,7 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
     body = response.json()
     assert body["dependency"]["run_id"] == str(dependency_run_id)
     assert body["understanding"]["run_id"] == str(understanding_run_id)
+    assert "quality_checkpoint" not in body["understanding"]["result"]
     assert body["generation"] == generation
     assert body["verification"] == verification
     assert body["runtime_preparation"] == runtime_plan

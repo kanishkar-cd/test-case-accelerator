@@ -11,6 +11,7 @@ from app.schemas.runtime_preparation import (
     RuntimeExecutionPlan,
     RuntimeExecutionTarget,
     RuntimePreparationIssue,
+    RuntimeTestClassification,
 )
 from app.schemas.test_case import TestCase
 
@@ -67,16 +68,39 @@ class RuntimePreparationService:
         ):
             endpoint = None
         if endpoint is None:
+            if self._has_unresolved_http_method(trace, endpoints):
+                route = self._text(trace.get("route")) or self._text(
+                    reference.get("route")
+                )
+                issue = RuntimePreparationIssue(
+                    test_case_id=case.id,
+                    code="http_method_unresolved",
+                    message="No exact HTTP method reference could be resolved",
+                )
+                return RuntimeExecutionTarget(
+                    test_case_id=case.id,
+                    classification=RuntimeTestClassification.HTTP,
+                    route=route,
+                    http_method=None,
+                    executable=False,
+                    traceability=trace,
+                    issues=[issue],
+                )
+            classification = (
+                RuntimeTestClassification.INTEGRATION
+                if case.category.value == "exception/integration"
+                else RuntimeTestClassification.UNIT
+            )
             issue = RuntimePreparationIssue(
                 test_case_id=case.id,
                 code="non_http_test",
                 message=(
-                    "Test does not target a Stage 3 HTTP endpoint and is not "
-                    "eligible for HTTP runtime validation"
+                    "Internal helper function (HTTP validation not applicable)"
                 ),
             )
             return RuntimeExecutionTarget(
                 test_case_id=case.id,
+                classification=classification,
                 executable=False,
                 traceability=trace,
                 issues=[issue],
@@ -104,6 +128,28 @@ class RuntimePreparationService:
                 source, trace, reference, keys=("query_parameters",)
             )
         )
+        required_headers, unresolved_headers = self._parameters(
+            self._first(
+                trace, source, reference,
+                keys=("required_headers", "headers"),
+            )
+        )
+        required_headers = {
+            str(name): str(value)
+            for name, value in required_headers.items()
+        }
+        authentication_value = self._first(
+            trace, source, reference,
+            keys=("authentication_required", "requires_auth", "authenticated"),
+        )
+        authentication_required = (
+            bool(authentication_value)
+            if authentication_value is not None else None
+        )
+        authentication_schemes = self._strings(self._first(
+            trace, source, reference,
+            keys=("authentication_schemes", "security_schemes"),
+        ))
 
         request_model = (
             self._text(source.get("request_model"))
@@ -139,6 +185,12 @@ class RuntimePreparationService:
             )
         if expected_response is None:
             expected_response = self._model_example(models, response_model)
+        expected_response_fields = self._strings(self._first(
+            trace, source, reference,
+            keys=("expected_response_fields", "response_fields"),
+        ))
+        if not expected_response_fields and isinstance(expected_response, dict):
+            expected_response_fields = sorted(expected_response)
 
         issues = []
         if route is None:
@@ -185,6 +237,23 @@ class RuntimePreparationService:
                     + ", ".join(sorted(unresolved_query))
                 ),
             ))
+        if unresolved_headers:
+            issues.append(RuntimePreparationIssue(
+                test_case_id=case.id,
+                code="missing_required_headers",
+                message=(
+                    "Missing required headers: "
+                    + ", ".join(sorted(unresolved_headers))
+                ),
+            ))
+        if authentication_required is True and not self._has_authentication(
+            required_headers
+        ):
+            issues.append(RuntimePreparationIssue(
+                test_case_id=case.id,
+                code="missing_authentication",
+                message="Missing authentication",
+            ))
 
         payload_required = (
             method in {"POST", "PUT", "PATCH"}
@@ -201,13 +270,18 @@ class RuntimePreparationService:
         executable = not issues
         return RuntimeExecutionTarget(
             test_case_id=case.id,
+            classification=RuntimeTestClassification.HTTP,
             route=route,
             http_method=method,
             expected_http_status=status,
             path_parameters=path_parameters,
             query_parameters=query_parameters,
+            required_headers=required_headers,
+            authentication_required=authentication_required,
+            authentication_schemes=authentication_schemes,
             request_payload=deepcopy(payload),
             expected_response=deepcopy(expected_response),
+            expected_response_fields=expected_response_fields,
             executable=executable,
             traceability=trace,
             issues=issues,
@@ -223,14 +297,24 @@ class RuntimePreparationService:
         )
         if explicit_symbol is not None:
             return endpoint.get("handler") == explicit_symbol
-        if trace.get("route"):
-            return endpoint.get("route") == trace.get("route")
+        explicit_method = RuntimePreparationService._text(trace.get("method"))
+        if trace.get("route") and explicit_method:
+            return (
+                endpoint.get("route") == trace.get("route")
+                and RuntimePreparationService._method_matches(
+                    endpoint, explicit_method
+                )
+            )
         return any(
             isinstance(reference, dict)
+            and RuntimePreparationService._text(reference.get("method"))
             and reference.get("route") == endpoint.get("route")
+            and RuntimePreparationService._method_matches(
+                endpoint, reference["method"]
+            )
             and (
-                reference.get("handler") is None
-                or reference.get("handler") == endpoint.get("handler")
+                reference.get("handler") is not None
+                and reference.get("handler") == endpoint.get("handler")
             )
             for reference in (
                 trace.get("api_routes", [])
@@ -243,109 +327,103 @@ class RuntimePreparationService:
     def _exact_endpoint(
         trace: dict[str, Any], endpoints: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
-        explicit_route = trace.get("route")
-        if explicit_route:
-            route_matches = [
-                endpoint for endpoint in endpoints
-                if endpoint.get("route") == explicit_route
-            ]
-            explicit_method = RuntimePreparationService._text(
-                trace.get("method")
-            )
-            match = next(
-                (
-                    endpoint for endpoint in route_matches
-                    if explicit_method is not None
-                    and RuntimePreparationService._text(
-                        endpoint.get("method")
-                    )
-                    and endpoint["method"].upper() == explicit_method.upper()
-                ),
-                None,
-            )
-            match = match or next(iter(route_matches), None)
-            if match is not None:
-                return match
-
-        # An explicit primary symbol is an exact endpoint identity, unlike the
-        # broader candidate-symbol collection used only as a final fallback.
-        explicit_symbol = trace.get("symbol")
-        if explicit_symbol:
-            match = next(
-                (
-                    endpoint for endpoint in endpoints
-                    if endpoint.get("handler") == explicit_symbol
-                ),
-                None,
-            )
-            if match is not None:
-                return match
-
         references = trace.get("api_routes", [])
         references = references if isinstance(references, list) else []
+        explicit_symbol = RuntimePreparationService._text(trace.get("symbol"))
+        if explicit_symbol:
+            candidates = [
+                endpoint for endpoint in endpoints
+                if endpoint.get("handler") == explicit_symbol
+            ]
+            if not candidates:
+                return None
+            method = RuntimePreparationService._text(trace.get("method"))
+            if method is None:
+                method = next(
+                    (
+                        RuntimePreparationService._text(item.get("method"))
+                        for item in references
+                        if isinstance(item, dict)
+                        and item.get("handler") == explicit_symbol
+                        and RuntimePreparationService._text(item.get("method"))
+                    ),
+                    None,
+                )
+            if method is not None:
+                candidates = [
+                    endpoint for endpoint in candidates
+                    if RuntimePreparationService._method_matches(endpoint, method)
+                ]
+                if not candidates:
+                    return None
+            elif len(candidates) != 1:
+                return None
 
-        # Candidate order is meaningful. Resolve each reference against Stage 3
-        # before considering the next candidate instead of scanning endpoints
-        # for membership in an unordered collection.
+            route = RuntimePreparationService._text(trace.get("route"))
+            if route is not None:
+                candidates = [
+                    endpoint for endpoint in candidates
+                    if endpoint.get("route") == route
+                ]
+            return candidates[0] if len(candidates) == 1 else None
+
         for reference in references:
             if not isinstance(reference, dict):
                 continue
             route = reference.get("route")
             method = RuntimePreparationService._text(reference.get("method"))
             handler = reference.get("handler")
-            exact = next(
-                (
-                    endpoint for endpoint in endpoints
-                    if route
-                    and endpoint.get("route") == route
-                    and (
-                        method is None
-                        or (
-                            RuntimePreparationService._text(
-                                endpoint.get("method")
-                            )
-                            and endpoint["method"].upper() == method.upper()
-                        )
-                    )
-                    and (
-                        handler is None
-                        or endpoint.get("handler") == handler
-                    )
-                ),
-                None,
-            )
-            if exact is not None:
-                return exact
-            route_match = next(
-                (
-                    endpoint for endpoint in endpoints
-                    if route and endpoint.get("route") == route
-                ),
-                None,
-            )
-            if route_match is not None:
-                return route_match
+            if not route or method is None:
+                continue
+            matches = [
+                endpoint for endpoint in endpoints
+                if (handler is None or endpoint.get("handler") == handler)
+                and RuntimePreparationService._method_matches(endpoint, method)
+                and endpoint.get("route") == route
+            ]
+            if len(matches) == 1:
+                return matches[0]
 
-        symbols = {
-            *(
-                trace.get("symbols", [])
-                if isinstance(trace.get("symbols"), list)
-                else []
-            ),
-        } - {None}
-        symbols.update(
-            item.get("handler")
-            for item in references
-            if isinstance(item, dict) and item.get("handler")
-        )
-        return next(
-            (
-                endpoint
-                for endpoint in endpoints
-                if endpoint.get("handler") in symbols
-            ),
-            None,
-        )
+        route = RuntimePreparationService._text(trace.get("route"))
+        method = RuntimePreparationService._text(trace.get("method"))
+        if route and method:
+            matches = [
+                endpoint for endpoint in endpoints
+                if endpoint.get("route") == route
+                and RuntimePreparationService._method_matches(endpoint, method)
+            ]
+            return matches[0] if len(matches) == 1 else None
+        return None
+
+    @staticmethod
+    def _method_matches(endpoint: dict[str, Any], method: str) -> bool:
+        endpoint_method = RuntimePreparationService._text(endpoint.get("method"))
+        return bool(endpoint_method and endpoint_method.upper() == method.upper())
+
+    @staticmethod
+    def _has_unresolved_http_method(
+        trace: dict[str, Any], endpoints: list[dict[str, Any]]
+    ) -> bool:
+        symbol = RuntimePreparationService._text(trace.get("symbol"))
+        if symbol:
+            handler_matches = [
+                endpoint for endpoint in endpoints
+                if endpoint.get("handler") == symbol
+            ]
+            if not handler_matches:
+                return False
+            method = RuntimePreparationService._text(trace.get("method"))
+            if method is not None:
+                return not any(
+                    RuntimePreparationService._method_matches(endpoint, method)
+                    for endpoint in handler_matches
+                )
+            return len(handler_matches) != 1
+
+        route = RuntimePreparationService._text(trace.get("route"))
+        if route and any(endpoint.get("route") == route for endpoint in endpoints):
+            return RuntimePreparationService._text(trace.get("method")) is None
+        return False
 
     @staticmethod
     def _first(
@@ -629,6 +707,27 @@ class RuntimePreparationService:
     @staticmethod
     def _text(value: Any) -> str | None:
         return value.strip() if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
+    def _strings(value: Any) -> list[str]:
+        if isinstance(value, str) and value.strip():
+            return [value.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [
+                item.strip() for item in value
+                if isinstance(item, str) and item.strip()
+            ]
+        if isinstance(value, dict):
+            return [str(item) for item in value]
+        return []
+
+    @staticmethod
+    def _has_authentication(headers: dict[str, str]) -> bool:
+        return any(
+            name.casefold() in {"authorization", "x-api-key", "api-key"}
+            and bool(value)
+            for name, value in headers.items()
+        )
 
 
 _UNRESOLVED = object()

@@ -15,7 +15,11 @@ class ReportGenerator:
             counts[mapping[result["runtime_status"]]] += 1
         total = len(results)
         counts["total"] = total
-        counts["pass_rate"] = round(counts["passed"] / total * 100, 2) if total else 0.0
+        executed = counts["passed"] + counts["failed"]
+        counts["executed"] = executed
+        counts["pass_rate"] = (
+            round(counts["passed"] / executed * 100, 2) if executed else 0.0
+        )
         preparation_failures = sum(
             isinstance(result.get("expected_result"), dict)
             and result["expected_result"].get("source") == "Runtime Preparation"

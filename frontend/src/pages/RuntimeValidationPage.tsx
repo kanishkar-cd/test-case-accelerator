@@ -6,7 +6,7 @@ import type { RuntimeTestStatus, RuntimeValidationReport, RuntimeValidationRun, 
 import { Badge, Button, Empty, ErrorNotice, Loading, MetricCard, PageHeader, Section } from '../components/ui'
 import { useAppState } from '../state/app-state'
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8000'
+const DEFAULT_BASE_URL = 'http://127.0.0.1:8001'
 const TERMINAL_STATUSES = new Set<RuntimeValidationStatus>(['completed', 'failed', 'partial', 'timed_out', 'cancelled'])
 const MAX_POLL_FAILURES = 3
 

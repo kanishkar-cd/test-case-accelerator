@@ -55,6 +55,7 @@ def test_preparation_resolves_executable_http_spec_without_mutation() -> None:
     assert plan.prepared_tests == 1
     assert plan.unresolved_tests == 0
     assert plan.targets[0].route == "/projects/{project_id}"
+    assert plan.targets[0].classification == "HTTP"
     assert plan.targets[0].http_method == "PATCH"
     assert plan.targets[0].expected_http_status == 200
     assert plan.targets[0].path_parameters == {"project_id": 42}
@@ -76,8 +77,11 @@ def test_preparation_classifies_missing_endpoint_as_non_http() -> None:
     assert plan.unresolved_tests == 1
     assert plan.targets[0].route is None
     assert plan.targets[0].http_method is None
+    assert plan.targets[0].classification == "UNIT"
     assert [issue.code for issue in plan.issues] == ["non_http_test"]
-    assert "does not target a Stage 3 HTTP endpoint" in plan.issues[0].message
+    assert plan.issues[0].message == (
+        "Internal helper function (HTTP validation not applicable)"
+    )
 
 
 def test_preparation_defaults_empty_get_status_to_200() -> None:
@@ -243,7 +247,7 @@ def test_preparation_uses_matching_exception_status_and_explicit_route() -> None
     assert target.executable is True
 
 
-def test_endpoint_selection_prefers_explicit_route_over_multiple_candidates() -> None:
+def test_endpoint_selection_does_not_override_unknown_handler_with_route() -> None:
     trace = {
         "route": "/login",
         "method": "POST",
@@ -270,8 +274,7 @@ def test_endpoint_selection_prefers_explicit_route_over_multiple_candidates() ->
 
     endpoint = RuntimePreparationService._exact_endpoint(trace, endpoints)
 
-    assert endpoint is not None
-    assert endpoint["route"] == "/login"
+    assert endpoint is None
 
 
 def test_endpoint_selection_uses_exact_symbol_before_candidate_routes() -> None:
@@ -309,6 +312,91 @@ def test_endpoint_selection_preserves_candidate_route_order() -> None:
 
     assert endpoint is not None
     assert endpoint["route"] == "/login"
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PUT", "POST"])
+def test_endpoint_resolution_preserves_exact_http_method(method: str) -> None:
+    handler = f"{method.lower()}_item"
+    suite = [_case("TC-METHOD", {
+        "symbol": handler,
+        "method": method,
+        "route": "/items/{item_id}",
+        "path_parameters": {"item_id": 1},
+        "request_payload": {"name": "example"},
+    })]
+    stage3 = {"api_endpoints": [
+        {
+            "route": "/items/{item_id}",
+            "method": "GET",
+            "handler": "read_item",
+            "success_status_codes": [200],
+        },
+        {
+            "route": "/items/{item_id}",
+            "method": method,
+            "handler": handler,
+            "success_status_codes": [200],
+        },
+    ]}
+
+    target = RuntimePreparationService().prepare(suite, stage3).targets[0]
+
+    assert target.http_method == method
+    assert target.http_method != "GET"
+    assert target.executable is True
+
+
+def test_repository_symbol_is_not_promoted_from_call_graph_route() -> None:
+    suite = [_case("TC-REPOSITORY", {
+        "file": "app/repositories/items.py",
+        "symbol": "delete_item_repository",
+        "api_routes": [{
+            "route": "/items/{item_id}",
+            "method": "DELETE",
+            "handler": "delete_item",
+        }],
+    })]
+    stage3 = {"api_endpoints": [{
+        "route": "/items/{item_id}",
+        "method": "DELETE",
+        "handler": "delete_item",
+        "success_status_codes": [204],
+    }]}
+
+    target = RuntimePreparationService().prepare(suite, stage3).targets[0]
+
+    assert target.classification == "UNIT"
+    assert target.http_method is None
+    assert target.executable is False
+    assert [issue.code for issue in target.issues] == ["non_http_test"]
+
+
+def test_missing_method_is_unresolved_without_get_fallback() -> None:
+    suite = [_case("TC-METHOD-MISSING", {
+        "route": "/items/{item_id}",
+    })]
+    stage3 = {"api_endpoints": [
+        {
+            "route": "/items/{item_id}",
+            "method": "GET",
+            "handler": "read_item",
+        },
+        {
+            "route": "/items/{item_id}",
+            "method": "DELETE",
+            "handler": "delete_item",
+        },
+    ]}
+
+    target = RuntimePreparationService().prepare(suite, stage3).targets[0]
+
+    assert target.classification == "HTTP"
+    assert target.route == "/items/{item_id}"
+    assert target.http_method is None
+    assert target.executable is False
+    assert [issue.code for issue in target.issues] == [
+        "http_method_unresolved"
+    ]
 
 
 def test_preparation_synthesizes_required_structured_request_field() -> None:

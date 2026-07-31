@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
-import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clock3, Code2, Download, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
+import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clipboard, Clock3, Code2, Download, Eye, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { api, securityScanErrorMessage } from '../api/client'
 import type { TestCase } from '../api/types'
@@ -36,6 +36,19 @@ function download(name: string, data: unknown) {
   anchor.download = `${name}.json`
   anchor.click()
   URL.revokeObjectURL(url)
+}
+
+function stage3ItemLabel(group: string, item: object, index: number) {
+  const value = item as Record<string, unknown>
+  if (group === 'Endpoints') return `${String(value.method ?? '')} ${String(value.route ?? '')}`.trim()
+  if (group === 'Request Models') return String(value.request_model ?? value.request_type ?? `Request ${index + 1}`)
+  if (group === 'Response Models') return String(value.response_model ?? value.response_type ?? `Response ${index + 1}`)
+  if (group === 'Exceptions') {
+    const exceptions = value.exceptions
+    return Array.isArray(exceptions) ? exceptions.join(', ') : `Exception ${index + 1}`
+  }
+  if (group === 'Semgrep Findings') return String(value.rule_id ?? value.message ?? `Finding ${index + 1}`)
+  return String(value.qualified_name ?? value.name ?? value.module ?? value.path ?? value.symbol ?? `Item ${index + 1}`)
 }
 
 function ActiveProjectGate({ children }: { children: ReactNode }) {
@@ -103,16 +116,51 @@ export function ProcessingPage() {
   const state = useAppState()
   const navigate = useNavigate()
   const job = state.jobs[id]
+  const [stage3Open, setStage3Open] = useState(true)
+  const [jsonOpen, setJsonOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const understanding = state.artifacts.understanding
+  const stage3 = understanding?.result
+  const developerMode = state.developerMode(id)
+  const stage3Groups = stage3 ? [
+    ['Modules', stage3.modules ?? []],
+    ['Imports', stage3.imports ?? []],
+    ['Functions', stage3.functions ?? []],
+    ['Classes', stage3.classes ?? []],
+    ['Endpoints', stage3.api_endpoints ?? []],
+    ['Request Models', (stage3.api_endpoints ?? []).filter((item) => item.request_model ?? item.request_type)],
+    ['Response Models', (stage3.api_endpoints ?? []).filter((item) => item.response_model ?? item.response_type)],
+    ['SQLAlchemy Models', (stage3.classes ?? stage3.data_models ?? []).filter((item) => Array.isArray(item.sqlalchemy_model_usage) && item.sqlalchemy_model_usage.length > 0)],
+    ['Exceptions', (stage3.functions ?? []).filter((item) => Array.isArray(item.exceptions) && item.exceptions.length > 0)],
+    ['Test Targets', stage3.test_targets ?? []],
+    ['Semgrep Findings', stage3.security_findings ?? []],
+  ] as const : []
+  const rawStage3Json = understanding ? JSON.stringify(understanding, null, 2) : ''
+  const copyStage3 = async () => {
+    if (!understanding) return
+    await navigator.clipboard.writeText(rawStage3Json)
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1500)
+  }
   useEffect(() => { if (id && state.activeProjectId !== id) state.setActiveProjectId(id) }, [id])
   useEffect(() => { if (job?.status === 'complete') { const timer = window.setTimeout(() => navigate(job.completionPath, { replace: true }), 700); return () => window.clearTimeout(timer) } }, [job?.status, job?.completionPath, navigate])
   if (!job) return <div className="page narrow"><PageHeader title="Loading saved results" subtitle="Checking the latest analysis for this project." /><Loading /></div>
   return <div className="assistant-page"><div className="assistant-workspace">
+    {job.kind === 'pipeline' && <label className="developer-mode-toggle"><span><strong>Developer Mode</strong><small>Pause after Stage 3 for validation</small></span><input type="checkbox" checked={developerMode} onChange={(event) => state.setDeveloperMode(id, event.target.checked)} /></label>}
     <header className="assistant-header"><div className={`assistant-avatar ${job.status}`}><Bot size={26} /></div><div><span className="assistant-presence"><i /> TestForge AI · {job.status === 'running' ? 'Working' : job.status === 'complete' ? 'Complete' : 'Paused'}</span><h1>{job.projectName}</h1></div><Badge tone={job.status === 'failed' ? 'danger' : job.status === 'complete' ? 'success' : 'info'}>{job.status}</Badge></header>
     <section className="assistant-message"><div className="message-icon"><Sparkles size={18} /></div><div><span>Current task</span><h2>{job.status === 'failed' ? 'I need your attention' : job.status === 'complete' ? (job.kind === 'security_scan' ? 'Your security report is ready' : 'Your verified test suite is ready') : job.stage}</h2><p>{job.status === 'running' ? (job.kind === 'security_scan' ? 'Semgrep is checking the uploaded source for security findings. Test generation has not started.' : 'I’m reading your project, checking assumptions against source evidence, and improving weak coverage automatically. No action is needed.') : job.status === 'complete' ? (job.kind === 'security_scan' ? 'The scan is saved. Opening the Security Report for your review.' : 'I’ve saved the optimized test suite and quality report. Opening your workspace now.') : 'Everything completed so far is saved. You can return to the project at any time.'}</p></div></section>
     {job.status === 'failed' && job.error && <ErrorNotice message={job.error} />}
     <div className="assistant-stats"><div><Gauge size={18} /><span>Progress<strong>{job.progress}%</strong></span></div><div><Clock3 size={18} /><span>Estimated time<strong>{job.estimatedTime}</strong></span></div><div><TrendingUp size={18} /><span>{job.retryAttempt ? 'Retry attempt' : 'Quality iteration'}<strong>{job.retryAttempt || job.iteration || 'Preparing'}</strong></span></div></div>
     {job.resumedStage && <p className="muted">Resumed stage: {job.resumedStage.replaceAll('_', ' ')}</p>}
     <div className="progress-track assistant-progress" aria-label={`${job.progress}% complete`}><i style={{ width: `${job.progress}%` }} /></div>
+    {understanding && stage3 && <section className="stage3-analysis">
+      <button className="stage3-analysis-head" aria-expanded={stage3Open} onClick={() => setStage3Open((open) => !open)}><span><Code2 size={18} /><strong>Stage 3 Analysis</strong></span>{stage3Open ? <ChevronUp size={18} /> : <ChevronDown size={18} />}</button>
+      {stage3Open && <div className="stage3-analysis-body">
+        <div className="stage3-analysis-grid">{stage3Groups.map(([label, items]) => <div key={label}><span>{label}</span><strong>{items.length}</strong>{items.length > 0 && <small>{items.slice(0, 8).map((item, index) => stage3ItemLabel(label, item, index)).join(' · ')}{items.length > 8 ? ` · +${items.length - 8} more` : ''}</small>}</div>)}</div>
+        <div className="stage3-actions"><Button variant="secondary" onClick={() => setJsonOpen((open) => !open)}><Eye size={15} /> View JSON</Button><Button variant="secondary" onClick={() => void copyStage3()}><Clipboard size={15} /> {copied ? 'Copied' : 'Copy JSON'}</Button><Button variant="secondary" onClick={() => download(`${job.projectName}-stage-3-response`, understanding)}><Download size={15} /> Download JSON</Button>{job.pausedAfterStage3 && <Button onClick={() => { const project = state.projects.find((item) => item.id === id); if (project) state.continuePipeline(project) }}><ArrowRight size={15} /> Continue Pipeline</Button>}</div>
+        {jsonOpen && <pre className="stage3-json">{rawStage3Json}</pre>}
+      </div>}
+    </section>}
     <section className="activity-timeline"><div className="timeline-heading"><div><h2>AI activity</h2><p>Live milestones from this analysis</p></div>{job.status === 'running' && <span className="thinking"><i /><i /><i /></span>}</div>
       <div className="timeline-list">{[...job.timeline].reverse().map((activity, index) => <article key={activity.id} className={activity.status}><span className="timeline-marker">{activity.status === 'failed' ? <CircleAlert size={16} /> : activity.status === 'active' ? <Sparkles size={16} /> : <CheckCircle2 size={16} />}</span><div><strong>{activity.label}</strong><p>{activity.detail}</p></div><time>{index === 0 && job.status === 'running' ? 'Just now' : activity.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></article>)}</div>
     </section>

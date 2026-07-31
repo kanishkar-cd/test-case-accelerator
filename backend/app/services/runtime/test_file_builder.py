@@ -15,7 +15,7 @@ from app.schemas.test_case import TestCase
 TEST_MODULE_TEMPLATE = Template(r'''
 import json
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 RESULT_DIRECTORY = Path({{ result_directory }})
@@ -61,11 +61,13 @@ def _resolve_url(url_template, path_parameters, dependency_parameters):
 
 def _execute(
     case_id, method, url_template, path_parameters, dependency_parameters,
-    capture_parameters, payload, expected_status, expected_body,
+    capture_parameters, headers, payload, expected_status, expected_body,
+    expected_fields,
 ):
     url = _resolve_url(url_template, path_parameters, dependency_parameters)
     body = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
+    request_headers = {"Content-Type": "application/json", **headers}
+    request = Request(url, data=body, method=method, headers=request_headers)
     started = __import__("time").perf_counter()
     try:
         response = urlopen(request, timeout=15)
@@ -74,6 +76,8 @@ def _execute(
     except HTTPError as error:
         status = error.code
         raw = error.read().decode("utf-8", errors="replace")
+    except (URLError, OSError) as error:
+        raise AssertionError(f"Backend unavailable: {error}") from error
     duration_ms = (__import__("time").perf_counter() - started) * 1000
     try:
         parsed = json.loads(raw) if raw else None
@@ -92,6 +96,10 @@ def _execute(
     assert status == expected_status, f"Expected HTTP {expected_status}, got {status}; actual={parsed!r}"
     if expected_body is not None:
         assert parsed == expected_body, f"Expected body {expected_body!r}, got {parsed!r}"
+    if expected_fields:
+        assert isinstance(parsed, dict), f"Expected JSON object with fields {expected_fields!r}, got {parsed!r}"
+        missing = [field for field in expected_fields if field not in parsed]
+        assert not missing, f"Expected response fields missing: {missing!r}; actual={parsed!r}"
 
 {% for test in tests %}
 def {{ test.function_name }}():
@@ -100,9 +108,11 @@ def {{ test.function_name }}():
         json.loads({{ test.path_parameters_json }}),
         json.loads({{ test.dependency_parameters_json }}),
         json.loads({{ test.capture_parameters_json }}),
+        json.loads({{ test.headers_json }}),
         json.loads({{ test.payload_json }}) if {{ test.has_payload }} else None,
         {{ test.expected_status }},
         json.loads({{ test.expected_body_json }}) if {{ test.has_expected_body }} else None,
+        json.loads({{ test.expected_fields_json }}),
     )
 {% endfor %}
 '''.strip())
@@ -176,6 +186,7 @@ class TestFileBuilder:
                 "capture_parameters_json": repr(json.dumps(
                     specification["capture_parameters"]
                 )),
+                "headers_json": repr(json.dumps(specification["headers"])),
                 "payload_json": repr(json.dumps(specification["payload"])),
                 "has_payload": repr(specification["payload"] is not None),
                 "expected_status": specification["expected_status"],
@@ -185,6 +196,9 @@ class TestFileBuilder:
                 "has_expected_body": repr(
                     specification["expected_body"] is not None
                 ),
+                "expected_fields_json": repr(json.dumps(
+                    specification["expected_fields"]
+                )),
             })
             executable.append(ExecutableTest(
                 case_id=case_id,
@@ -266,6 +280,15 @@ class TestFileBuilder:
             "payload": payload,
             "expected_status": expected_status,
             "expected_body": trace.get("expected_response"),
+            "expected_fields": trace.get("expected_response_fields", []),
+            "headers": (
+                trace.get("required_headers", trace.get("headers", {}))
+                if isinstance(
+                    trace.get("required_headers", trace.get("headers", {})),
+                    dict,
+                )
+                else {}
+            ),
         }, None
 
     @staticmethod
@@ -305,6 +328,8 @@ class TestFileBuilder:
             "payload": case.request_payload,
             "expected_status": case.expected_http_status,
             "expected_body": case.expected_response,
+            "expected_fields": list(case.expected_response_fields),
+            "headers": dict(case.required_headers),
         }, None
 
     @staticmethod

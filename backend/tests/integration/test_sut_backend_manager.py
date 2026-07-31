@@ -1,0 +1,415 @@
+import io
+from pathlib import Path
+import sqlite3
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+from app.services.runtime.sut_backend_manager import (
+    SUTBackendManager,
+    SUTBackendStartupError,
+)
+
+
+EXPECTED = [{"route": "/items", "method": "GET"}]
+MATCHING_OPENAPI = {
+    "openapi": "3.1.0",
+    "paths": {"/items": {"get": {"responses": {"200": {}}}}},
+}
+
+
+class FakeProcess:
+    def __init__(self, *, exit_code=None, output="startup output\n"):
+        self._exit_code = exit_code
+        self.stdout = io.StringIO(output)
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self._exit_code
+
+    def terminate(self):
+        self.terminated = True
+        self._exit_code = 0
+
+    def kill(self):
+        self.killed = True
+        self._exit_code = -9
+
+    def wait(self, timeout=None):
+        return self._exit_code
+
+
+def _source(tmp_path: Path, content: str | None = None) -> Path:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "main.py").write_text(
+        content
+        or "from fastapi import FastAPI\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+    return source
+
+
+def test_uploaded_backend_is_started_waited_for_and_stopped(tmp_path) -> None:
+    openapi = Mock()
+    openapi.load_document.side_effect = [
+        (None, "refused"),
+        (None, "starting"),
+        (MATCHING_OPENAPI, None),
+    ]
+    process = FakeProcess()
+    factory = Mock(return_value=process)
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=factory,
+        sleep=lambda _: None,
+        port_probe=lambda: False,
+    )
+
+    with manager.ensure_running(
+        _source(tmp_path), expected_endpoints=EXPECTED
+    ) as lease:
+        assert lease.spawned is True
+        assert lease.document == MATCHING_OPENAPI
+        command = factory.call_args.args[0]
+        assert command[-5:] == [
+            "main:app", "--host", "127.0.0.1", "--port", "8001"
+        ]
+
+    assert process.terminated is True
+    assert process.killed is False
+
+
+def test_existing_uploaded_backend_is_reused(tmp_path) -> None:
+    openapi = Mock()
+    openapi.load_document.return_value = (MATCHING_OPENAPI, None)
+    factory = Mock()
+    manager = SUTBackendManager(openapi, process_factory=factory)
+
+    lease = manager.ensure_running(
+        _source(tmp_path), expected_endpoints=EXPECTED
+    )
+
+    assert lease.spawned is False
+    factory.assert_not_called()
+    lease.close()
+
+
+def test_startup_failure_contains_entry_command_output_and_reason(
+    tmp_path,
+) -> None:
+    openapi = Mock()
+    openapi.load_document.return_value = (None, "refused")
+    process = FakeProcess(exit_code=1, output="ImportError: missing package\n")
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=Mock(return_value=process),
+        port_probe=lambda: False,
+    )
+
+    with pytest.raises(SUTBackendStartupError) as captured:
+        manager.ensure_running(
+            _source(tmp_path), expected_endpoints=EXPECTED
+        )
+
+    message = str(captured.value)
+    assert "Detected entry point: main:app" in message
+    assert "Startup command:" in message
+    assert "uvicorn exited with code 1" in message
+    assert "ImportError: missing package" in message
+
+
+def test_startup_timeout_terminates_spawned_process(tmp_path) -> None:
+    now = [0.0]
+
+    def sleep(delay):
+        now[0] += delay
+
+    openapi = Mock()
+    openapi.load_document.return_value = (None, "refused")
+    process = FakeProcess()
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=Mock(return_value=process),
+        clock=lambda: now[0],
+        sleep=sleep,
+        port_probe=lambda: False,
+    )
+
+    with pytest.raises(SUTBackendStartupError, match="timed out"):
+        manager.ensure_running(
+            _source(tmp_path),
+            expected_endpoints=EXPECTED,
+            timeout_seconds=1,
+        )
+
+    assert process.terminated is True
+
+
+def test_incorrect_process_on_port_8001_is_not_modified(tmp_path) -> None:
+    openapi = Mock()
+    openapi.load_document.return_value = (
+        {"openapi": "3.1.0", "paths": {"/accelerator": {"get": {}}}},
+        None,
+    )
+    factory = Mock()
+    manager = SUTBackendManager(openapi, process_factory=factory)
+
+    with pytest.raises(
+        SUTBackendStartupError,
+        match="different application",
+    ):
+        manager.ensure_running(
+            _source(tmp_path), expected_endpoints=EXPECTED
+        )
+
+    factory.assert_not_called()
+
+
+def test_starlette_entry_point_is_detected(tmp_path) -> None:
+    entry = SUTBackendManager.detect_entry_point(_source(
+        tmp_path,
+        "from starlette.applications import Starlette\n"
+        "app = Starlette()\n",
+    ))
+
+    assert entry.framework == "Starlette"
+    assert entry.import_target == "main:app"
+
+
+def test_nested_fastapi_entry_point_is_discovered_recursively(tmp_path) -> None:
+    source = tmp_path / "source"
+    backend = source / "backend"
+    backend.mkdir(parents=True)
+    (backend / "service.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+
+    entry = SUTBackendManager.detect_entry_point(source)
+
+    assert entry.framework == "FastAPI"
+    assert entry.import_target == "backend.service:app"
+
+
+def test_main_module_outranks_other_nested_applications(tmp_path) -> None:
+    source = tmp_path / "source"
+    backend = source / "backend"
+    backend.mkdir(parents=True)
+    (backend / "service.py").write_text(
+        "from fastapi import FastAPI\nservice_app = FastAPI()\n",
+        encoding="utf-8",
+    )
+    (backend / "main.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+
+    entry = SUTBackendManager.detect_entry_point(source)
+
+    assert entry.import_target == "backend.main:app"
+
+
+def test_router_aggregation_and_test_reference_rank_candidates(tmp_path) -> None:
+    source = tmp_path / "source"
+    backend = source / "backend"
+    tests = source / "tests"
+    backend.mkdir(parents=True)
+    tests.mkdir()
+    (backend / "plain.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+    (backend / "api.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from backend.items_router import router\n"
+        "app = FastAPI()\n"
+        "app.include_router(router)\n",
+        encoding="utf-8",
+    )
+    (tests / "test_api.py").write_text(
+        "from backend.api import app\n",
+        encoding="utf-8",
+    )
+
+    entry = SUTBackendManager.detect_entry_point(source)
+
+    assert entry.import_target == "backend.api:app"
+
+
+def test_all_application_assignments_are_ranked(caplog, tmp_path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "applications.py").write_text(
+        "from fastapi import FastAPI\n"
+        "first = FastAPI()\n"
+        "second = FastAPI()\n",
+        encoding="utf-8",
+    )
+
+    SUTBackendManager.detect_entry_point(source)
+
+    ranking_logs = [
+        record.message for record in caplog.records
+        if "SUT ASGI candidate ranking" in record.message
+    ]
+    assert len(ranking_logs) == 2
+    assert any("applications:first" in message for message in ranking_logs)
+    assert any("applications:second" in message for message in ranking_logs)
+
+
+def test_alembic_project_is_upgraded_before_uvicorn(tmp_path) -> None:
+    source = _source(tmp_path)
+    (source / "alembic.ini").write_text(
+        "[alembic]\nscript_location = alembic\n",
+        encoding="utf-8",
+    )
+    (source / "alembic").mkdir()
+    events = []
+    runner = Mock(side_effect=lambda *args, **kwargs: (
+        events.append("initialize")
+        or subprocess.CompletedProcess(args[0], 0, "", "")
+    ))
+    process = FakeProcess()
+    factory = Mock(side_effect=lambda *args, **kwargs: (
+        events.append("uvicorn") or process
+    ))
+    openapi = Mock()
+    openapi.load_document.side_effect = [
+        (None, "refused"), (MATCHING_OPENAPI, None),
+    ]
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=factory,
+        command_runner=runner,
+        sleep=lambda _: None,
+        port_probe=lambda: False,
+    )
+
+    with manager.ensure_running(source, expected_endpoints=EXPECTED):
+        initialization = runner.call_args.args[0]
+        environment = runner.call_args.kwargs["env"]
+        assert "command.upgrade(cfg, 'head')" in initialization[-1]
+        assert environment["DATABASE_URL"].startswith("sqlite:///")
+        assert environment["RUNTIME_VALIDATION"] == "true"
+
+    assert events == ["initialize", "uvicorn"]
+
+
+def test_sqlalchemy_project_creates_isolated_database_and_cleans_up(
+    tmp_path,
+) -> None:
+    source = _source(
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from models import Item\n"
+        "app = FastAPI()\n",
+    )
+    (source / "database.py").write_text(
+        "import os\n"
+        "from sqlalchemy import create_engine\n"
+        "from sqlalchemy.orm import declarative_base\n"
+        "engine = create_engine(os.environ['DATABASE_URL'])\n"
+        "Base = declarative_base()\n",
+        encoding="utf-8",
+    )
+    (source / "models.py").write_text(
+        "from sqlalchemy import Column, Integer\n"
+        "from database import Base\n"
+        "class Item(Base):\n"
+        "    __tablename__ = 'items'\n"
+        "    id = Column(Integer, primary_key=True)\n",
+        encoding="utf-8",
+    )
+    openapi = Mock()
+    openapi.load_document.side_effect = [
+        (None, "refused"), (MATCHING_OPENAPI, None),
+    ]
+    factory = Mock(return_value=FakeProcess())
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=factory,
+        sleep=lambda _: None,
+        port_probe=lambda: False,
+    )
+
+    lease = manager.ensure_running(source, expected_endpoints=EXPECTED)
+    runtime = lease.runtime_environment
+    assert runtime is not None
+    runtime_root = runtime.source_directory.parent
+    database_path = Path(runtime.database_url.removeprefix("sqlite:///"))
+    assert database_path.is_file()
+    connection = sqlite3.connect(database_path)
+    try:
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    finally:
+        connection.close()
+    assert "items" in tables
+    assert not (source / "runtime.db").exists()
+
+    lease.close()
+
+    assert not runtime_root.exists()
+
+
+def test_project_without_database_skips_initialization(tmp_path) -> None:
+    openapi = Mock()
+    openapi.load_document.side_effect = [
+        (None, "refused"), (MATCHING_OPENAPI, None),
+    ]
+    runner = Mock()
+    manager = SUTBackendManager(
+        openapi,
+        process_factory=Mock(return_value=FakeProcess()),
+        command_runner=runner,
+        sleep=lambda _: None,
+        port_probe=lambda: False,
+    )
+
+    with manager.ensure_running(
+        _source(tmp_path), expected_endpoints=EXPECTED
+    ) as lease:
+        assert lease.runtime_environment is not None
+        assert lease.runtime_environment.strategy == "none"
+
+    runner.assert_not_called()
+
+
+def test_multiple_runtime_executions_use_distinct_databases(tmp_path) -> None:
+    source = _source(tmp_path)
+    (source / "database.py").write_text(
+        "from sqlalchemy.orm import declarative_base\n"
+        "Base = declarative_base()\n",
+        encoding="utf-8",
+    )
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    database_urls = []
+    runtime_roots = []
+
+    for _ in range(2):
+        openapi = Mock()
+        openapi.load_document.side_effect = [
+            (None, "refused"), (MATCHING_OPENAPI, None),
+        ]
+        manager = SUTBackendManager(
+            openapi,
+            process_factory=Mock(return_value=FakeProcess()),
+            command_runner=runner,
+            sleep=lambda _: None,
+            port_probe=lambda: False,
+        )
+        lease = manager.ensure_running(source, expected_endpoints=EXPECTED)
+        runtime = lease.runtime_environment
+        assert runtime is not None
+        database_urls.append(runtime.database_url)
+        runtime_roots.append(runtime.source_directory.parent)
+        lease.close()
+
+    assert database_urls[0] != database_urls[1]
+    assert all(not path.exists() for path in runtime_roots)

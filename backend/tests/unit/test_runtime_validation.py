@@ -15,7 +15,15 @@ from app.services.runtime.execution_manager import ExecutionManager
 from app.services.runtime.pytest_runner import PytestRunResult, PytestRunner
 from app.services.runtime.report_generator import ReportGenerator
 from app.services.runtime.result_collector import ResultCollector
-from app.services.runtime.runtime_validation_service import RuntimeValidationService
+from app.services.runtime.runtime_validation_service import (
+    RuntimeArtifactNotReadyError,
+    RuntimeValidationService,
+)
+from app.services.runtime.sut_backend_manager import (
+    SUT_BASE_URL,
+    SUTBackendLease,
+    SUTBackendStartupError,
+)
 from app.services.runtime.test_file_builder import (
     ExecutableTest,
     TestBuildResult as BuildResult,
@@ -295,14 +303,18 @@ def test_runtime_validation_service_loads_stage_six_and_persists_results(tmp_pat
         summary={"passed": 1, "failed": 0, "skipped": 0, "not_executable": 0, "total": 1, "pass_rate": 100},
         duration_ms=10,
     )
+    openapi = Mock()
+    openapi.load_document.return_value = ({}, None)
+    sut = Mock()
+    sut.ensure_running.return_value = SUTBackendLease({})
     service = RuntimeValidationService(
-        projects, code_runs, runtime_runs, storage, execution
+        projects, code_runs, runtime_runs, storage, execution, openapi, sut
     )
 
     result = service.run(
         project_id=project_id,
         code_understanding_run_id=source_run_id,
-        base_url="http://127.0.0.1:8000",
+        base_url="http://127.0.0.1:8001",
         test_case_ids=None,
         timeout_seconds=30,
     )
@@ -372,14 +384,21 @@ def test_runtime_validation_uses_plan_and_reports_preparation_issues(
         },
         duration_ms=1,
     )
+    openapi = Mock()
+    openapi.load_document.return_value = ({}, None)
+    openapi.complete.side_effect = (
+        lambda targets, **_: (targets, None)
+    )
+    sut = Mock()
+    sut.ensure_running.return_value = SUTBackendLease({})
     service = RuntimeValidationService(
-        projects, code_runs, runtime_runs, storage, execution
+        projects, code_runs, runtime_runs, storage, execution, openapi, sut
     )
 
     service.run(
         project_id=project_id,
         code_understanding_run_id=source_run_id,
-        base_url="http://example",
+        base_url="http://127.0.0.1:8001",
         test_case_ids=None,
         timeout_seconds=30,
     )
@@ -420,6 +439,65 @@ def test_runtime_plan_filters_mixed_targets_by_requested_ids(tmp_path) -> None:
 
     assert [target.test_case_id for target in executable] == ["TC-RUN"]
     assert [failure["test_case_id"] for failure in failures] == ["TC-SKIP"]
+
+
+def test_runtime_report_preserves_non_http_preparation_reason() -> None:
+    message = "Internal helper function (HTTP validation not applicable)"
+    issue = RuntimePreparationIssue(
+        test_case_id="TC-UNIT",
+        code="non_http_test",
+        message=message,
+    )
+    plan = RuntimeExecutionPlan(
+        targets=[RuntimeExecutionTarget(
+            test_case_id="TC-UNIT",
+            classification="UNIT",
+            executable=False,
+            issues=[issue],
+        )],
+        issues=[issue],
+        total_tests=1,
+        prepared_tests=0,
+        unresolved_tests=1,
+    )
+
+    executable, failures = RuntimeValidationService._from_runtime_plan(plan)
+
+    assert executable == []
+    assert failures[0]["expected_result"]["classification"] == "UNIT"
+    assert failures[0]["expected_result"]["issues"] == [{
+        "code": "non_http_test",
+        "message": message,
+    }]
+    assert failures[0]["assertion_failure"] == message
+
+
+def test_completed_openapi_target_ignores_stale_global_preparation_issue() -> None:
+    stale = RuntimePreparationIssue(
+        test_case_id="TC-RUN",
+        code="request_payload_unresolved",
+        message="Old preparation issue",
+    )
+    plan = RuntimeExecutionPlan(
+        targets=[RuntimeExecutionTarget(
+            test_case_id="TC-RUN",
+            classification="HTTP",
+            route="/users",
+            http_method="POST",
+            expected_http_status=201,
+            request_payload={"email": "user@example.com"},
+            executable=True,
+        )],
+        issues=[stale],
+        total_tests=1,
+        prepared_tests=0,
+        unresolved_tests=1,
+    )
+
+    executable, failures = RuntimeValidationService._from_runtime_plan(plan)
+
+    assert [target.test_case_id for target in executable] == ["TC-RUN"]
+    assert failures == []
 
 
 def test_runtime_selection_includes_resource_creation_prerequisite() -> None:
@@ -464,7 +542,7 @@ def test_report_generator_counts_all_runtime_outcomes() -> None:
     ])
     assert summary == {
         "passed": 1, "failed": 1, "skipped": 1, "not_executable": 1,
-        "total": 4, "pass_rate": 25.0,
+        "total": 4, "executed": 2, "pass_rate": 50.0,
     }
 
 
@@ -473,7 +551,7 @@ def test_runtime_validation_retry_reuses_previous_execution_inputs() -> None:
         id=uuid.uuid4(), project_id=uuid.uuid4(), status="failed",
         failed_stage="runtime_validation", result={"runtime_execution_plan": {}},
     )
-    previous = Mock(status="failed", base_url="http://example")
+    previous = Mock(status="failed", base_url="http://127.0.0.1:8000")
     code_runs = Mock()
     code_runs.get_by_id.return_value = source
     runtime_runs = Mock()
@@ -489,8 +567,70 @@ def test_runtime_validation_retry_reuses_previous_execution_inputs() -> None:
     service.run.assert_called_once_with(
         project_id=source.project_id,
         code_understanding_run_id=source.id,
-        base_url="http://example",
+        base_url="http://127.0.0.1:8001",
         test_case_ids=None,
         timeout_seconds=45,
     )
     code_runs.complete.assert_called_once_with(source, source.result)
+
+
+def test_runtime_validation_rejects_accelerator_backend_target() -> None:
+    service = RuntimeValidationService(
+        Mock(), Mock(), Mock(), Mock(), Mock(), Mock()
+    )
+
+    with pytest.raises(
+        RuntimeArtifactNotReadyError,
+        match="fixed at http://127.0.0.1:8001",
+    ):
+        service.run(
+            project_id=uuid.uuid4(),
+            code_understanding_run_id=None,
+            base_url="http://127.0.0.1:8000",
+            test_case_ids=None,
+            timeout_seconds=30,
+        )
+
+
+def test_runtime_validation_reports_automatic_startup_failure(tmp_path) -> None:
+    project_id, source_run_id = uuid.uuid4(), uuid.uuid4()
+    projects, code_runs, runtime_runs, sut = (
+        Mock(), Mock(), Mock(), Mock()
+    )
+    projects.get_by_id.return_value = Mock(
+        id=project_id, storage_path="unused"
+    )
+    code_runs.get_by_id.return_value = Mock(
+        id=source_run_id,
+        project_id=project_id,
+        status="completed",
+        result={},
+    )
+    storage = Mock()
+    storage.resolve_project_directory.return_value = tmp_path
+    message = (
+        "Uploaded backend startup failed.\n"
+        "Detected entry point: main:app\n"
+        "Startup command: python -m uvicorn main:app\n"
+        "Reason: uvicorn exited with code 1\n"
+        "stdout/stderr:\nImportError"
+    )
+    sut.ensure_running.side_effect = SUTBackendStartupError(message)
+    service = RuntimeValidationService(
+        projects, code_runs, runtime_runs, storage, Mock(), Mock(), sut
+    )
+
+    with pytest.raises(
+        RuntimeArtifactNotReadyError,
+        match="Uploaded backend startup failed",
+    ) as captured:
+        service.run(
+            project_id=project_id,
+            code_understanding_run_id=source_run_id,
+            base_url=SUT_BASE_URL,
+            test_case_ids=None,
+            timeout_seconds=30,
+        )
+
+    assert str(captured.value) == message
+    runtime_runs.create_run.assert_not_called()

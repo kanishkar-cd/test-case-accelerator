@@ -47,10 +47,18 @@ export interface SecurityScan {
 export interface ApiEndpoint {
   method: string; route: string; handler: string; file: string
   request_type?: string | null; response_type?: string | null
+  request_model?: string | null; response_model?: string | null
   authentication?: string | null; side_effects?: string[]
 }
 export interface Stage3Result {
   project_summary: string; architecture: string
+  modules?: Array<Record<string, unknown>>
+  imports?: Array<Record<string, unknown>>
+  functions?: Array<Record<string, unknown>>
+  classes?: Array<Record<string, unknown>>
+  symbol_table?: Array<Record<string, unknown>>
+  call_graph?: Array<Record<string, unknown>>
+  security_findings?: Array<Record<string, unknown>>
   components: Array<Record<string, unknown>>
   entrypoints: Array<Record<string, unknown>>
   api_endpoints: ApiEndpoint[]

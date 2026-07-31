@@ -11,13 +11,39 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.prompts.code_understanding import SYSTEM_PROMPT, build_user_prompt
 from app.schemas.test_case import TestGenerationResult
 from app.schemas.test_verification import TestVerificationResult
 from app.schemas.test_quality import QualityEvaluation, QualityLoopResult
 from app.schemas.runtime_preparation import RuntimeExecutionPlan
 
 logger = logging.getLogger(__name__)
+
+
+class _ExecutableNodeCollector(ast.NodeVisitor):
+    """Collect direct runtime AST while excluding nested definitions/metadata."""
+
+    def __init__(self) -> None:
+        self.nodes: list[ast.AST] = []
+
+    def visit(self, node: ast.AST) -> Any:
+        self.nodes.append(node)
+        return super().visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        return
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self.visit(node.value)
 
 
 class SourceFileContext(BaseModel):
@@ -44,6 +70,100 @@ class CodeUnderstandingContext(BaseModel):
     dependency_run_id: uuid.UUID
     files: list[SourceFileContext]
     omitted_files: list[str] = Field(default_factory=list)
+    security_findings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SecurityFindingDescription(BaseModel):
+    """Semgrep finding attached to a Stage 3 source entity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    rule_id: str
+    severity: str
+    file: str
+    line: int
+    message: str
+    cwe: list[str] = Field(default_factory=list)
+    owasp: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModuleDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    file: str
+    imports: list[str] = Field(default_factory=list)
+
+
+class ImportDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    module: str
+    file: str
+    names: list[str] = Field(default_factory=list)
+    level: int = 0
+
+
+class SymbolDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    qualified_name: str
+    kind: str
+    file: str
+    line: int
+    end_line: int
+    parent: str | None = None
+
+
+class CallGraphEdge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    caller: str
+    callee: str
+    file: str
+    line: int
+
+
+class FunctionDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    qualified_name: str
+    file: str
+    line: int
+    end_line: int
+    is_async: bool = False
+    parameters: list[str] = Field(default_factory=list)
+    return_type: str | None = None
+    decorators: list[str] = Field(default_factory=list)
+    calls: list[str] = Field(default_factory=list)
+    exceptions: list[str] = Field(default_factory=list)
+    sqlalchemy_model_usage: list[str] = Field(default_factory=list)
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
+
+
+class ClassDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    qualified_name: str
+    file: str
+    line: int
+    end_line: int
+    fields: list[str] = Field(default_factory=list)
+    bases: list[str] = Field(default_factory=list)
+    inheritance: list[str] = Field(default_factory=list)
+    decorators: list[str] = Field(default_factory=list)
+    methods: list[str] = Field(default_factory=list)
+    sqlalchemy_model_usage: list[str] = Field(default_factory=list)
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
 
 
 class ArchitectureComponent(BaseModel):
@@ -74,6 +194,7 @@ class ApiEndpointDescription(BaseModel):
     response_type: str | None = None
     request_model: str | None = None
     response_model: str | None = None
+    dependencies: list[str] = Field(default_factory=list)
     success_status_codes: list[int] = Field(default_factory=list)
     error_status_codes: list[int] = Field(default_factory=list)
     exception_status_mappings: list["ExceptionStatusMapping"] = Field(
@@ -81,6 +202,9 @@ class ApiEndpointDescription(BaseModel):
     )
     authentication: str | None = None
     side_effects: list[str] = Field(default_factory=list)
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
 
 
 class ExceptionStatusMapping(BaseModel):
@@ -100,6 +224,27 @@ class PydanticFieldDescription(BaseModel):
     has_default: bool = False
     default: Any | None = None
     examples: list[Any] = Field(default_factory=list)
+    min_length: int | None = None
+    max_length: int | None = None
+    pattern: str | None = None
+    regex: str | None = None
+    gt: Any | None = None
+    lt: Any | None = None
+    ge: Any | None = None
+    le: Any | None = None
+    description: str | None = None
+    title: str | None = None
+    default_factory: str | None = None
+
+
+class PydanticValidatorDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    fields: list[str] = Field(default_factory=list)
+    mode: str | None = None
+    decorator: str
+    is_async: bool = False
 
 
 class PydanticSchemaDescription(BaseModel):
@@ -108,7 +253,30 @@ class PydanticSchemaDescription(BaseModel):
     name: str
     file: str
     fields: list[PydanticFieldDescription] = Field(default_factory=list)
+    validators: list[PydanticValidatorDescription] = Field(default_factory=list)
     examples: list[Any] = Field(default_factory=list)
+
+
+class SQLAlchemyColumnDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    type: str | None = None
+    primary_key: bool = False
+    foreign_keys: list[str] = Field(default_factory=list)
+    nullable: bool | None = None
+    default: Any | None = None
+    index: bool = False
+    unique: bool = False
+
+
+class SQLAlchemySessionFactoryDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    file: str
+    factory: str
+    bind: str | None = None
 
 
 class DataModelDescription(BaseModel):
@@ -117,8 +285,20 @@ class DataModelDescription(BaseModel):
     name: str
     file: str
     fields: list[str] = Field(default_factory=list)
+    columns: list[SQLAlchemyColumnDescription] = Field(default_factory=list)
+    primary_keys: list[str] = Field(default_factory=list)
+    foreign_keys: list[str] = Field(default_factory=list)
     relationships: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
+    indexes: list[str] = Field(default_factory=list)
+    unique_constraints: list[str] = Field(default_factory=list)
+    check_constraints: list[str] = Field(default_factory=list)
+    methods: list[str] = Field(default_factory=list)
+    decorators: list[str] = Field(default_factory=list)
+    sqlalchemy_model_usage: list[str] = Field(default_factory=list)
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
 
 
 class BusinessRuleDescription(BaseModel):
@@ -151,6 +331,9 @@ class TestTargetDescription(BaseModel):
         default_factory=list,
         description="Conditional outcomes that require independent test coverage",
     )
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
 
 
 class AmbiguityDescription(BaseModel):
@@ -176,6 +359,18 @@ class CodeUnderstandingResult(BaseModel):
 
     project_summary: str
     architecture: str
+    modules: list[ModuleDescription] = Field(default_factory=list)
+    imports: list[ImportDescription] = Field(default_factory=list)
+    functions: list[FunctionDescription] = Field(default_factory=list)
+    classes: list[ClassDescription] = Field(default_factory=list)
+    symbol_table: list[SymbolDescription] = Field(default_factory=list)
+    call_graph: list[CallGraphEdge] = Field(default_factory=list)
+    sqlalchemy_session_factories: list[
+        SQLAlchemySessionFactoryDescription
+    ] = Field(default_factory=list)
+    security_findings: list[SecurityFindingDescription] = Field(
+        default_factory=list
+    )
     components: list[ArchitectureComponent] = Field(default_factory=list)
     entrypoints: list[EntrypointDescription] = Field(default_factory=list)
     api_endpoints: list[ApiEndpointDescription] = Field(default_factory=list)
@@ -189,6 +384,57 @@ class CodeUnderstandingResult(BaseModel):
     test_targets: list[TestTargetDescription] = Field(default_factory=list)
     ambiguities: list[AmbiguityDescription] = Field(default_factory=list)
     analyzed_files: list[AnalyzedFileDescription] = Field(default_factory=list)
+
+    def assert_no_ellipsis(self) -> None:
+        """Fail with an actionable path before JSON serialization."""
+
+        def visit(
+            value: Any,
+            path: str,
+            *,
+            field_name: str,
+            model_name: str,
+        ) -> None:
+            if value is Ellipsis:
+                raise ValueError(
+                    "Stage 3 contains non-serializable Ellipsis: "
+                    f"field='{field_name}', path='{path}', "
+                    f"offending_model='{model_name}'"
+                )
+            if isinstance(value, BaseModel):
+                nested_model = type(value).__name__
+                for nested_field in type(value).model_fields:
+                    visit(
+                        getattr(value, nested_field),
+                        f"{path}.{nested_field}",
+                        field_name=nested_field,
+                        model_name=nested_model,
+                    )
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    visit(
+                        item,
+                        f"{path}[{key!r}]",
+                        field_name=str(key),
+                        model_name=model_name,
+                    )
+                return
+            if isinstance(value, (list, tuple, set, frozenset)):
+                for index, item in enumerate(value):
+                    visit(
+                        item,
+                        f"{path}[{index}]",
+                        field_name=field_name,
+                        model_name=model_name,
+                    )
+
+        visit(
+            self,
+            type(self).__name__,
+            field_name="<root>",
+            model_name=type(self).__name__,
+        )
 
 
 class ProviderSemanticFlow(BaseModel):
@@ -270,9 +516,10 @@ class StructuredOutputClient(Protocol):
 
 
 class CodeUnderstandingAgent:
-    """Invoke an injected LLM client and validate its structured result."""
+    """Produce the Stage 3 artifact using deterministic Python analysis."""
 
-    def __init__(self, client: StructuredOutputClient) -> None:
+    def __init__(self, client: StructuredOutputClient | None = None) -> None:
+        # Retained only for construction compatibility. Stage 3A never invokes it.
         self._client = client
 
     def analyze(
@@ -282,12 +529,11 @@ class CodeUnderstandingAgent:
         max_file_characters: int = 2500,
         max_total_characters: int = 10000,
     ) -> CodeUnderstandingResult:
-        _, enriched = self.analyze_with_artifacts(
-            context,
-            max_file_characters=max_file_characters,
-            max_total_characters=max_total_characters,
+        from app.services.code_understanding.static_analyzer import (
+            PythonStaticAnalyzer,
         )
-        return enriched
+
+        return PythonStaticAnalyzer().analyze(context)
 
     def analyze_with_artifacts(
         self,
@@ -295,36 +541,20 @@ class CodeUnderstandingAgent:
         *,
         max_file_characters: int = 2500,
         max_total_characters: int = 10000,
-    ) -> tuple[dict[str, Any], CodeUnderstandingResult]:
-        """Return the successful lean provider payload and enriched artifact."""
-        response = self._client.generate_structured(
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=build_user_prompt(context.model_dump(mode="json")),
-            response_model=ProviderCodeUnderstandingResult,
-            context=context,
-            max_file_characters=max_file_characters,
-            max_total_characters=max_total_characters,
-        )
-        provider_result = self._provider_result(response)
-        provider_payload = provider_result.model_dump(mode="json")
-        enriched = self._enrich_provider_result(provider_result, context)
-        provider_size = self._serialized_size(provider_payload)
+    ) -> tuple[None, CodeUnderstandingResult]:
+        """Return a deterministic artifact without a provider response."""
+        enriched = self.analyze(context)
+        enriched.assert_no_ellipsis()
         enriched_size = self._serialized_size(
             enriched.model_dump(mode="json")
         )
-        provider_tokens = max(1, (provider_size + 3) // 4)
         enriched_tokens = max(1, (enriched_size + 3) // 4)
         logger.info(
-            "Stage 3 structured output sizes provider_response_chars=%d "
-            "final_enriched_response_chars=%d enrichment_delta_chars=%d "
-            "provider_response_tokens=%d enriched_response_tokens=%d",
-            provider_size,
+            "Stage 3 deterministic output size chars=%d tokens=%d",
             enriched_size,
-            enriched_size - provider_size,
-            provider_tokens,
             enriched_tokens,
         )
-        return provider_payload, enriched
+        return None, enriched
 
     @staticmethod
     def _provider_result(response: BaseModel | Any) -> ProviderCodeUnderstandingResult:
@@ -383,6 +613,7 @@ class CodeUnderstandingAgent:
                 response_type=fact["response_model"],
                 request_model=fact["request_model"],
                 response_model=fact["response_model"],
+                dependencies=fact["dependencies"],
                 success_status_codes=fact["success_status_codes"],
                 error_status_codes=fact["error_status_codes"],
                 exception_status_mappings=fact["exception_status_mappings"],
@@ -539,14 +770,18 @@ class CodeUnderstandingAgent:
     ) -> list[TestTargetDescription]:
         targets = []
         for source, tree in parsed:
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in cls._runtime_function_nodes(tree):
+                if not cls._is_executable_target(node):
                     continue
+                collector = _ExecutableNodeCollector()
+                for statement in node.body:
+                    collector.visit(statement)
                 calls = sorted({
                     name
-                    for item in ast.walk(node)
+                    for item in collector.nodes
                     if isinstance(item, ast.Call)
                     and (name := cls._call_name(item.func)) is not None
+                    and not cls._non_runtime_call(item)
                 })
                 targets.append(TestTargetDescription(
                     symbol=node.name,
@@ -557,8 +792,89 @@ class CodeUnderstandingAgent:
         return targets
 
     @staticmethod
+    def _runtime_function_nodes(
+        tree: ast.Module,
+    ) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+        return [
+            function
+            for node in tree.body
+            for function in (
+                [node]
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                else [
+                    item for item in node.body
+                    if isinstance(item, (
+                        ast.FunctionDef, ast.AsyncFunctionDef
+                    ))
+                ]
+                if isinstance(node, ast.ClassDef)
+                else []
+            )
+        ]
+
+    @classmethod
+    def _is_executable_target(
+        cls, node: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> bool:
+        if node.name.startswith("__") and node.name.endswith("__"):
+            return False
+        decorators = {
+            cls._call_name(
+                decorator.func if isinstance(decorator, ast.Call)
+                else decorator
+            )
+            for decorator in node.decorator_list
+        }
+        if decorators.intersection({"overload", "abstractmethod"}):
+            return False
+        body = [
+            statement for statement in node.body
+            if not (
+                isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str)
+            )
+        ]
+        if not body or all(
+            isinstance(statement, ast.Pass)
+            or (
+                isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+                and statement.value.value is Ellipsis
+            )
+            for statement in body
+        ):
+            return False
+        if (
+            len(body) == 1
+            and isinstance(body[0], ast.Raise)
+            and isinstance(body[0].exc, ast.Call)
+            and cls._call_name(body[0].exc.func) == "NotImplementedError"
+        ):
+            return False
+        return True
+
+    @classmethod
+    def _non_runtime_call(cls, call: ast.Call) -> bool:
+        name = cls._call_name(call.func)
+        if name == "Depends":
+            return True
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        root = call.func.value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        return (
+            name in {"get", "post", "put", "patch", "delete", "options", "head"}
+            and isinstance(root, ast.Name)
+            and root.id.casefold().endswith("router")
+        )
+
+    @classmethod
     def _enrich_test_targets(
-        result: CodeUnderstandingResult, context: CodeUnderstandingContext
+        cls,
+        result: CodeUnderstandingResult,
+        context: CodeUnderstandingContext,
     ) -> list[TestTargetDescription]:
         facts: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
         for source in context.files:
@@ -568,13 +884,13 @@ class CodeUnderstandingAgent:
                 tree = ast.parse(source.content)
             except SyntaxError:
                 continue
-            for function in (
-                node for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            ):
+            for function in cls._runtime_function_nodes(tree):
+                collector = _ExecutableNodeCollector()
+                for statement in function.body:
+                    collector.visit(statement)
                 branches: list[str] = []
                 edge_cases: list[str] = []
-                for node in ast.walk(function):
+                for node in collector.nodes:
                     if isinstance(node, ast.If):
                         condition = ast.unparse(node.test)
                         branches.extend([condition, f"not ({condition})"])
@@ -592,7 +908,11 @@ class CodeUnderstandingAgent:
                                 f"{name} < {value}", f"{name} == {value}",
                                 f"{name} > {value}",
                             ])
-                    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                    if (
+                        isinstance(node, ast.Subscript)
+                        and isinstance(node.ctx, ast.Load)
+                        and not cls._typing_subscript(node)
+                    ):
                         edge_cases.append(
                             f"missing key access may raise KeyError: {ast.unparse(node)}"
                         )
@@ -609,6 +929,22 @@ class CodeUnderstandingAgent:
         return enriched
 
     @staticmethod
+    def _typing_subscript(node: ast.Subscript) -> bool:
+        value = node.value
+        if isinstance(value, ast.Name):
+            return value.id in {
+                "Annotated", "Any", "ClassVar", "Dict", "Final", "FrozenSet",
+                "Generator", "Iterable", "Iterator", "List", "Literal",
+                "Mapping", "Optional", "Sequence", "Set", "Tuple", "Type",
+                "Union",
+            }
+        return (
+            isinstance(value, ast.Attribute)
+            and isinstance(value.value, ast.Name)
+            and value.value.id in {"typing", "typing_extensions"}
+        )
+
+    @staticmethod
     def _source_endpoints(
         context: CodeUnderstandingContext,
     ) -> dict[tuple[str, str, str, str], dict[str, Any]]:
@@ -623,6 +959,130 @@ class CodeUnderstandingAgent:
             except SyntaxError:
                 continue
             parsed.append((source, tree))
+
+        module_files = {
+            CodeUnderstandingAgent._module_name(source.path): source.path
+            for source, _ in parsed
+        }
+        router_prefixes: dict[tuple[str, str], str] = {}
+        imports: dict[str, dict[str, tuple[str, str | None]]] = {}
+        for source, tree in parsed:
+            bindings: dict[str, tuple[str, str | None]] = {}
+            for statement in tree.body:
+                if isinstance(statement, ast.Import):
+                    for alias in statement.names:
+                        bindings[alias.asname or alias.name.split(".")[0]] = (
+                            alias.name, None
+                        )
+                elif isinstance(statement, ast.ImportFrom):
+                    imported_module = statement.module or ""
+                    if statement.level:
+                        package = CodeUnderstandingAgent._module_name(
+                            source.path
+                        ).split(".")
+                        if not source.path.replace("\\", "/").endswith(
+                            "/__init__.py"
+                        ):
+                            package = package[:-1]
+                        package = package[
+                            :max(0, len(package) - statement.level + 1)
+                        ]
+                        imported_module = ".".join([
+                            *package,
+                            *([imported_module] if imported_module else []),
+                        ])
+                    for alias in statement.names:
+                        bindings[alias.asname or alias.name] = (
+                            ".".join(filter(None, [
+                                imported_module, alias.name
+                            ])),
+                            alias.name,
+                        )
+                elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                    targets = (
+                        statement.targets
+                        if isinstance(statement, ast.Assign)
+                        else [statement.target]
+                    )
+                    value = statement.value
+                    if (
+                        isinstance(value, ast.Call)
+                        and CodeUnderstandingAgent._call_name(value.func)
+                        == "APIRouter"
+                    ):
+                        prefix = CodeUnderstandingAgent._string_keyword(
+                            value, "prefix"
+                        ) or ""
+                        for target in targets:
+                            if isinstance(target, ast.Name):
+                                router_prefixes[(source.path, target.id)] = prefix
+            imports[source.path] = bindings
+
+        def resolve_router(file: str, expression: ast.AST) -> tuple[str, str] | None:
+            if isinstance(expression, ast.Name):
+                local = (file, expression.id)
+                if local in router_prefixes:
+                    return local
+                binding = imports.get(file, {}).get(expression.id)
+                if binding and binding[1]:
+                    module = binding[0].rsplit(".", 1)[0]
+                    candidate = (module_files.get(module, ""), binding[1])
+                    return candidate if candidate in router_prefixes else None
+            if isinstance(expression, ast.Attribute) and isinstance(
+                expression.value, ast.Name
+            ):
+                binding = imports.get(file, {}).get(expression.value.id)
+                if binding:
+                    candidate = (
+                        module_files.get(binding[0], ""), expression.attr
+                    )
+                    return candidate if candidate in router_prefixes else None
+            return None
+
+        inclusions: dict[
+            tuple[str, str], list[tuple[tuple[str, str] | None, str]]
+        ] = {}
+        for source, tree in parsed:
+            for call in (
+                item for item in ast.walk(tree) if isinstance(item, ast.Call)
+            ):
+                if (
+                    not isinstance(call.func, ast.Attribute)
+                    or call.func.attr != "include_router"
+                    or not call.args
+                ):
+                    continue
+                child = resolve_router(source.path, call.args[0])
+                if child is None:
+                    continue
+                parent = resolve_router(source.path, call.func.value)
+                inclusions.setdefault(child, []).append((
+                    parent,
+                    CodeUnderstandingAgent._string_keyword(
+                        call, "prefix"
+                    ) or "",
+                ))
+
+        def mount_prefixes(
+            router: tuple[str, str],
+            visited: frozenset[tuple[str, str]] = frozenset(),
+        ) -> list[str]:
+            if router in visited:
+                return [""]
+            mounted = inclusions.get(router)
+            if not mounted:
+                return [""]
+            prefixes = []
+            for parent, include_prefix in mounted:
+                if parent is None:
+                    prefixes.append(include_prefix)
+                else:
+                    for ancestor in mount_prefixes(parent, visited | {router}):
+                        prefixes.append(CodeUnderstandingAgent._join_route(
+                            ancestor, router_prefixes.get(parent, ""),
+                            include_prefix,
+                        ))
+            return list(dict.fromkeys(prefixes))
 
         exception_statuses: dict[str, int] = {}
         function_entries: dict[
@@ -677,26 +1137,128 @@ class CodeUnderstandingAgent:
                         success, errors = CodeUnderstandingAgent._decorator_statuses(
                             decorator
                         )
-                        mappings = CodeUnderstandingAgent._transitive_mappings(
-                            node.name, functions
+                        if not success:
+                            success.add(200)
+                        mappings = {
+                            (item.exception, item.status_code): item
+                            for item in CodeUnderstandingAgent._transitive_mappings(
+                                node.name, functions
+                            )
+                        }
+                        mappings.update({
+                            (item.exception, item.status_code): item
+                            for item in CodeUnderstandingAgent._raised_statuses(
+                                node, exception_statuses
+                            )
+                        })
+                        ordered_mappings = [
+                            mappings[key] for key in sorted(mappings)
+                        ]
+                        errors.update(
+                            item.status_code for item in ordered_mappings
                         )
-                        errors.update(item.status_code for item in mappings)
                         request_model = CodeUnderstandingAgent._request_model(
                             node, pydantic_names
                         )
                         response_model = CodeUnderstandingAgent._keyword_type(
                             decorator, "response_model"
                         )
-                        result[(
-                            method.upper(), route.value, node.name, source.path
-                        )] = {
-                            "request_model": request_model,
-                            "response_model": response_model,
-                            "success_status_codes": sorted(success),
-                            "error_status_codes": sorted(errors),
-                            "exception_status_mappings": mappings,
-                        }
+                        dependencies = CodeUnderstandingAgent._dependencies(
+                            node, decorator
+                        )
+                        owner = (
+                            function.value
+                            if isinstance(function, ast.Attribute)
+                            else None
+                        )
+                        router = (
+                            resolve_router(source.path, owner)
+                            if owner is not None else None
+                        )
+                        prefixes = (
+                            mount_prefixes(router) if router is not None else [""]
+                        )
+                        router_prefix = (
+                            router_prefixes.get(router, "")
+                            if router is not None else ""
+                        )
+                        for mounted_prefix in prefixes:
+                            final_route = CodeUnderstandingAgent._join_route(
+                                mounted_prefix, router_prefix, route.value
+                            )
+                            result[(
+                                method.upper(), final_route, node.name, source.path
+                            )] = {
+                                "request_model": request_model,
+                                "response_model": response_model,
+                                "dependencies": dependencies,
+                                "success_status_codes": sorted(success),
+                                "error_status_codes": sorted(errors),
+                                "exception_status_mappings": ordered_mappings,
+                            }
         return result
+
+    @staticmethod
+    def _module_name(path: str) -> str:
+        module = path.replace("\\", "/").removesuffix(".py").replace("/", ".")
+        return module.removesuffix(".__init__")
+
+    @staticmethod
+    def _string_keyword(call: ast.Call, name: str) -> str | None:
+        return next(
+            (
+                keyword.value.value
+                for keyword in call.keywords
+                if keyword.arg == name
+                and isinstance(keyword.value, ast.Constant)
+                and isinstance(keyword.value.value, str)
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _join_route(*parts: str) -> str:
+        nonempty = [part for part in parts if part]
+        if not nonempty:
+            return "/"
+        trailing_slash = nonempty[-1].endswith("/")
+        route = "/" + "/".join(
+            part.strip("/") for part in nonempty if part.strip("/")
+        )
+        if route != "/" and trailing_slash:
+            route += "/"
+        return route
+
+    @classmethod
+    def _dependencies(
+        cls,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        decorator: ast.Call,
+    ) -> list[str]:
+        dependencies: list[str] = []
+
+        def collect(value: ast.AST | None) -> None:
+            if value is None:
+                return
+            for item in ast.walk(value):
+                if (
+                    isinstance(item, ast.Call)
+                    and cls._call_name(item.func) == "Depends"
+                ):
+                    dependencies.append(
+                        ast.unparse(item.args[0]) if item.args else "Depends"
+                    )
+
+        for default in [*node.args.defaults, *node.args.kw_defaults]:
+            collect(default)
+        for argument in [
+            *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs
+        ]:
+            collect(argument.annotation)
+        for keyword in decorator.keywords:
+            if keyword.arg == "dependencies":
+                collect(keyword.value)
+        return list(dict.fromkeys(dependencies))
 
     @staticmethod
     def _status_value(node: ast.AST | None) -> int | None:
@@ -862,14 +1424,102 @@ class CodeUnderstandingAgent:
                         has_default=has_default,
                         default=default,
                         examples=examples,
+                        **cls._field_constraints(
+                            item.annotation, item.value
+                        ),
                     ))
                 schemas.append(PydanticSchemaDescription(
                     name=node.name,
                     file=source.path,
                     fields=fields,
+                    validators=cls._pydantic_validators(node),
                     examples=cls._schema_examples(node),
                 ))
         return schemas
+
+    @classmethod
+    def _field_constraints(
+        cls, annotation: ast.AST, value: ast.AST | None
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "min_length": None,
+            "max_length": None,
+            "pattern": None,
+            "regex": None,
+            "gt": None,
+            "lt": None,
+            "ge": None,
+            "le": None,
+            "description": None,
+            "title": None,
+            "default_factory": None,
+        }
+        field_calls = [
+            item
+            for root in (annotation, value)
+            if root is not None
+            for item in ast.walk(root)
+            if isinstance(item, ast.Call)
+            and cls._call_name(item.func) == "Field"
+        ]
+        for call in field_calls:
+            for keyword in call.keywords:
+                if keyword.arg in metadata:
+                    metadata[keyword.arg] = (
+                        ast.unparse(keyword.value)
+                        if keyword.arg == "default_factory"
+                        else cls._literal(keyword.value)
+                    )
+        return metadata
+
+    @classmethod
+    def _pydantic_validators(
+        cls, node: ast.ClassDef
+    ) -> list[PydanticValidatorDescription]:
+        validators = []
+        decorator_names = {
+            "validator", "root_validator", "field_validator", "model_validator"
+        }
+        for item in node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in item.decorator_list:
+                call = decorator if isinstance(decorator, ast.Call) else None
+                function = call.func if call is not None else decorator
+                name = cls._call_name(function)
+                if name not in decorator_names:
+                    continue
+                fields = []
+                if call is not None and name in {"validator", "field_validator"}:
+                    fields = [
+                        literal
+                        for argument in call.args
+                        if isinstance((literal := cls._literal(argument)), str)
+                    ]
+                mode = None
+                if call is not None:
+                    mode = next(
+                        (
+                            cls._literal(keyword.value)
+                            for keyword in call.keywords
+                            if keyword.arg == "mode"
+                        ),
+                        None,
+                    )
+                    if mode is None and any(
+                        keyword.arg == "pre"
+                        and cls._literal(keyword.value) is True
+                        for keyword in call.keywords
+                    ):
+                        mode = "before"
+                validators.append(PydanticValidatorDescription(
+                    name=item.name,
+                    fields=fields,
+                    mode=mode if isinstance(mode, str) else None,
+                    decorator=ast.unparse(decorator),
+                    is_async=isinstance(item, ast.AsyncFunctionDef),
+                ))
+        return validators
 
     @classmethod
     def _field_metadata(
@@ -907,9 +1557,38 @@ class CodeUnderstandingAgent:
         if node is None:
             return None
         try:
-            return ast.literal_eval(node)
+            return CodeUnderstandingAgent._replace_ellipsis(
+                ast.literal_eval(node)
+            )
         except (ValueError, TypeError):
             return None
+
+    @staticmethod
+    def _replace_ellipsis(value: Any) -> Any:
+        """Normalize Python required-field sentinels into JSON-safe values."""
+        if value is Ellipsis:
+            return None
+        if isinstance(value, dict):
+            return {
+                key: CodeUnderstandingAgent._replace_ellipsis(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [
+                CodeUnderstandingAgent._replace_ellipsis(item)
+                for item in value
+            ]
+        if isinstance(value, tuple):
+            return tuple(
+                CodeUnderstandingAgent._replace_ellipsis(item)
+                for item in value
+            )
+        if isinstance(value, set):
+            return {
+                CodeUnderstandingAgent._replace_ellipsis(item)
+                for item in value
+            }
+        return value
 
     @classmethod
     def _schema_examples(cls, node: ast.ClassDef) -> list[Any]:

@@ -196,3 +196,27 @@ def test_failover_preserves_structured_output_contract() -> None:
         fallback.generate_structured.call_args.kwargs["response_model"]
         is CodeUnderstandingResult
     )
+
+
+def test_capacity_aware_routing_bypasses_undersized_primary() -> None:
+    primary, fallback = Mock(), Mock()
+    primary.can_fit_structured_request.return_value = False
+    fallback.can_fit_structured_request.return_value = True
+    fallback.generate_structured.return_value = _result()
+    client = ResilientStructuredOutputClient(
+        primary,
+        fallback,
+        max_attempts=1,
+        sleep=Mock(),
+        cooldown_registry=ProviderCooldownRegistry(clock=lambda: 0),
+    )
+
+    result = client.generate_structured_capacity_aware(
+        system_prompt="system",
+        user_prompt="large-stage-6-prompt",
+        response_model=CodeUnderstandingResult,
+    )
+
+    assert result == _result()
+    primary.generate_structured.assert_not_called()
+    fallback.generate_structured.assert_called_once()

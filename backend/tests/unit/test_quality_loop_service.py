@@ -383,6 +383,35 @@ def test_loop_limits_regeneration_batches_and_preserves_generated_suite(
     assert "===== QUALITY OPTIMIZATION SUMMARY =====" in caplog.text
 
 
+def test_regeneration_batches_split_before_provider_selection_by_prompt_size() -> None:
+    generator = Mock()
+    generator.estimate_regeneration_prompt_tokens.side_effect = (
+        lambda payload: (
+            len(payload["regeneration_plan"]["actions"]) * 4_000
+        )
+    )
+    service = QualityLoopService(
+        generator, Mock(), Mock(),
+        regeneration_batch_size=12,
+        regeneration_prompt_token_limit=6_000,
+    )
+    actions = [
+        RegenerationAction(
+            action="ADD",
+            category="positive",
+            target_symbol=f"target_{index}",
+        )
+        for index in range(3)
+    ]
+    plan = RegenerationPlan(
+        current_score=50, threshold=90, actions=actions
+    )
+
+    batches = service._prompt_sized_batches({}, plan, actions)
+
+    assert [len(batch) for batch in batches] == [1, 1, 1]
+
+
 def test_loop_uses_initial_verification_and_stops_when_no_replacements() -> None:
     cases = [_case("TC-1", "Weak case")]
     generator, verifier, evaluator = Mock(), Mock(), Mock()

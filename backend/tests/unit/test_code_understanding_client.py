@@ -18,7 +18,9 @@ from app.core.config import (
     LLMProviderConfigurationError,
     validate_llm_provider_configuration,
 )
-from app.dependencies.code_understanding import get_code_understanding_agent
+from app.dependencies.code_understanding import (
+    get_test_generation_agent,
+)
 from app.schemas.test_case import TestCaseBatch as CaseBatch
 
 
@@ -506,7 +508,7 @@ def test_generation_provider_uses_configured_token_limits(monkeypatch) -> None:
     monkeypatch.setattr(settings, "groq_tokens_per_minute", 8_000)
     monkeypatch.setattr(settings, "groq_model_max_output_tokens", 65_536)
 
-    provider = get_code_understanding_agent()._client._primary
+    provider = get_test_generation_agent()._client._primary
 
     assert provider._tokens_per_minute == 8_000
     assert provider._model_max_output_tokens == 65_536
@@ -525,22 +527,21 @@ def test_structured_output_client_rejects_missing_choice() -> None:
         )
 
 
-def test_agent_provider_configures_groq_endpoint(monkeypatch) -> None:
+def test_generation_agent_provider_configures_groq_endpoint(monkeypatch) -> None:
     monkeypatch.setattr(settings, "groq_api_key", SecretStr("test-key"))
     monkeypatch.setattr(settings, "groq_model", "configured-groq-model")
 
-    agent = get_code_understanding_agent()
-    provider = agent._client
+    provider = get_test_generation_agent()._client._primary
 
     assert provider._model == "configured-groq-model"
     assert str(provider._client.base_url) == "https://api.groq.com/openai/v1/"
 
 
-def test_agent_provider_rejects_empty_groq_key(monkeypatch) -> None:
+def test_generation_agent_provider_rejects_empty_groq_key(monkeypatch) -> None:
     monkeypatch.setattr(settings, "groq_api_key", SecretStr(""))
 
     with pytest.raises(RuntimeError, match="GROQ_API_KEY is required"):
-        get_code_understanding_agent()
+        get_test_generation_agent()
 
 
 def test_valid_cerebras_model_configures_distinct_fallback(monkeypatch) -> None:
@@ -549,7 +550,7 @@ def test_valid_cerebras_model_configures_distinct_fallback(monkeypatch) -> None:
     monkeypatch.setattr(settings, "cerebras_api_key", SecretStr("cerebras-key"))
     monkeypatch.setattr(settings, "cerebras_model", "gpt-oss-120b")
 
-    provider = get_code_understanding_agent()._client
+    provider = get_test_generation_agent()._client
 
     assert provider._primary._model == "openai/gpt-oss-20b"
     assert provider._fallback._model == "gpt-oss-120b"

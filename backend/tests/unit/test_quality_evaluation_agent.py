@@ -1,3 +1,5 @@
+import json
+
 from app.agents.quality_evaluation.agent import TestQualityEvaluationAgent as Evaluator
 
 
@@ -94,6 +96,70 @@ def test_ai_evaluation_is_normalized_to_configured_threshold_and_iteration() -> 
     assert result.overall_score == 0
     assert result.threshold_met is False
     assert result.iteration == 2
+
+
+def test_stage6_ai_prompt_is_compact_and_capacity_aware() -> None:
+    class Provider:
+        request = None
+
+        def generate_structured_capacity_aware(self, **kwargs):
+            self.request = kwargs
+            raise RuntimeError("temporarily unavailable")
+
+        def generate_structured(self, **kwargs):
+            raise AssertionError("Stage 6 must use capacity-aware routing")
+
+    provider = Provider()
+    case = {
+        "id": "TC-1",
+        "title": "Create project",
+        "description": "FULL_CASE_DESCRIPTION_SENTINEL",
+        "category": "positive",
+        "priority": "high",
+        "severity": "major",
+        "steps": ["FULL_CASE_STEPS_SENTINEL"],
+        "expected_results": ["Created"],
+        "traceability": {"symbol": "create_project"},
+    }
+    verification = {
+        "results": [{
+            "test_case_id": "TC-1",
+            "status": "Failed",
+            "confidence": 0.5,
+            "evidence": [{
+                "file": "projects.py",
+                "detail": "RAW_EVIDENCE_SENTINEL",
+            }],
+            "findings": [{
+                "check": "behavior_semantics",
+                "status": "Failed",
+                "detail": "Expected creation",
+                "evidence": [],
+            }],
+        }],
+        "summary": {"verified": 0, "partial": 0, "failed": 1},
+        "total_verified": 0,
+    }
+
+    Evaluator(client=provider).evaluate(
+        [case],
+        verification,
+        {
+            "test_targets": [{"symbol": "create_project"}],
+            "project_summary": "FULL_STAGE3_SENTINEL",
+        },
+        threshold=90,
+        iteration=1,
+    )
+
+    payload = json.loads(provider.request["user_prompt"])
+    serialized = provider.request["user_prompt"]
+    assert payload["suite_summary"]["total_tests"] == 1
+    assert payload["weak_test_cases"][0]["id"] == "TC-1"
+    assert "FULL_CASE_DESCRIPTION_SENTINEL" not in serialized
+    assert "FULL_CASE_STEPS_SENTINEL" not in serialized
+    assert "RAW_EVIDENCE_SENTINEL" not in serialized
+    assert "FULL_STAGE3_SENTINEL" not in serialized
 
 
 def test_quality_is_gated_by_discovered_target_coverage_and_failed_evidence() -> None:

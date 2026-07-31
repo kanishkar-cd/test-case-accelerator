@@ -244,6 +244,30 @@ class GroqStructuredOutputClient:
             _shared_reasoning_profile(self._provider_name(), model)
         )
 
+    def can_fit_structured_request(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[BaseModel],
+        minimum_completion_tokens: int = 512,
+    ) -> bool:
+        """Return whether this provider can accept the prompt before dispatch."""
+        if self._tokens_per_minute is None:
+            return True
+        schema = json.dumps(
+            response_model.model_json_schema(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        prompt_tokens = self._estimate_tokens(
+            system_prompt, user_prompt, schema
+        )
+        return (
+            self._tokens_per_minute - prompt_tokens - self._token_reserve
+            >= minimum_completion_tokens
+        )
+
     def generate_structured(
         self,
         *,
@@ -863,6 +887,76 @@ class ResilientStructuredOutputClient:
             "all_providers_exhausted reason=%s total_provider_attempts=%d "
             "attempts=%s",
             reason, len(records), records,
+        )
+        raise AllProvidersExhaustedError(
+            reason, last_error=last_error, attempts=records
+        ) from last_error
+
+    def generate_structured_capacity_aware(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[BaseModel],
+        max_completion_tokens: int | None = None,
+    ) -> BaseModel:
+        """Route Stage 6 work only to providers that can fit its prompt."""
+        request = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "response_model": response_model,
+            "max_completion_tokens": max_completion_tokens,
+            "context": None,
+            "max_file_characters": 2500,
+            "max_total_characters": 10000,
+        }
+        providers = [(self._primary_name, self._primary)]
+        if (
+            self._enable_failover
+            and self._fallback is not None
+            and self._fallback is not self._primary
+        ):
+            providers.append((self._fallback_name, self._fallback))
+        feasible = []
+        records: list[dict[str, object]] = []
+        for provider_name, provider in providers:
+            can_fit = getattr(provider, "can_fit_structured_request", None)
+            if callable(can_fit) and not can_fit(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=response_model,
+            ):
+                error = ProviderTokenBudgetError(
+                    f"{provider_name} token budget cannot fit this structured request"
+                )
+                records.append(self._attempt_record(
+                    provider_name, 0, error,
+                    retry_after=0, rate_limited=False,
+                ))
+                logger.info(
+                    "provider_skipped_before_dispatch provider=%s "
+                    "reason=prompt_token_budget",
+                    provider_name,
+                )
+                continue
+            feasible.append((provider_name, provider))
+        last_error: Exception | None = None
+        for provider_name, provider in feasible:
+            try:
+                return self._attempt_provider(
+                    provider, provider_name, request,
+                    self._max_attempts, records,
+                )
+            except Exception as error:
+                last_error = error
+        if last_error is None:
+            last_error = ProviderTokenBudgetError(
+                "No configured provider can fit the Stage 6 prompt"
+            )
+        reason = (
+            "all_providers_token_budget_exhausted"
+            if not feasible
+            else "all_providers_unavailable"
         )
         raise AllProvidersExhaustedError(
             reason, last_error=last_error, attempts=records

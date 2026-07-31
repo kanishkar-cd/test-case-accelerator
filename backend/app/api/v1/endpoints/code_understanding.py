@@ -24,6 +24,9 @@ from app.schemas.code_understanding import (
     TestVerificationRequest,
     TestVerificationResponse,
 )
+from app.schemas.dependency import DependencyRunDetail
+from app.schemas.file_metadata import FileMetadata
+from app.schemas.runtime_preparation import RuntimeExecutionPlan
 from app.schemas.test_quality import (
     QualityEvaluation,
     QualityEvaluationRequest,
@@ -189,13 +192,16 @@ def get_latest_pipeline_state(
             else None
         ),
         dependency=(
-            {
-                "run_id": dependency_run.id,
-                "project_id": dependency_run.project_id,
-                "project_path": dependency_run.project_path,
-                "status": dependency_run.status,
-                "files": dependency_run.files,
-            }
+            DependencyRunDetail(
+                run_id=dependency_run.id,
+                project_id=dependency_run.project_id,
+                project_path=dependency_run.project_path,
+                status=dependency_run.status,
+                files=[
+                    FileMetadata.model_validate(file, from_attributes=True)
+                    for file in dependency_run.files
+                ],
+            )
             if dependency_run is not None
             else None
         ),
@@ -204,10 +210,22 @@ def get_latest_pipeline_state(
             if understanding_run is not None
             else None
         ),
-        generation=state["test_generation"],
-        verification=state["test_verification"],
-        quality=state["quality_optimization"],
-        runtime_preparation=state.get("runtime_execution_plan"),
+        generation=(
+            TestGenerationResponse.model_validate(state["test_generation"])
+            if state["test_generation"] is not None else None
+        ),
+        verification=(
+            TestVerificationResponse.model_validate(state["test_verification"])
+            if state["test_verification"] is not None else None
+        ),
+        quality=(
+            QualityLoopResult.model_validate(state["quality_optimization"])
+            if state["quality_optimization"] is not None else None
+        ),
+        runtime_preparation=(
+            RuntimeExecutionPlan.model_validate(state["runtime_execution_plan"])
+            if state.get("runtime_execution_plan") is not None else None
+        ),
         failed_stage=retry_metadata["failed_stage"],
         failure_reason=retry_metadata["failure_reason"],
         retry_count=retry_metadata["retry_count"],
@@ -266,10 +284,13 @@ def get_latest_verification_results(
 
 def _run_response(run) -> CodeUnderstandingResponse:
     metadata = _retry_metadata(run)
+    result = dict(run.result) if isinstance(run.result, dict) else run.result
+    if isinstance(result, dict):
+        result.pop("quality_checkpoint", None)
     return CodeUnderstandingResponse(
         run_id=run.id,
         status=run.status,
-        result=run.result,
+        result=result,
         **metadata,
     )
 

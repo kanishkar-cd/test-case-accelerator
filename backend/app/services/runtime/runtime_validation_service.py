@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 
@@ -12,10 +13,19 @@ from app.schemas.runtime_validation import RuntimeValidationReport
 from app.schemas.runtime_preparation import (
     RuntimeExecutionPlan,
     RuntimeExecutionTarget,
+    RuntimePreparationIssue,
 )
 from app.schemas.test_case import TestCase
 from app.services.ingestion.storage_service import StorageService
 from app.services.runtime.execution_manager import ExecutionManager
+from app.services.runtime.openapi_metadata_service import OpenAPIMetadataService
+from app.services.runtime.sut_backend_manager import (
+    SUT_BASE_URL,
+    SUTBackendManager,
+    SUTBackendStartupError,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeValidationError(RuntimeError):
@@ -46,12 +56,18 @@ class RuntimeValidationService:
         runtime_repository: RuntimeValidationRepository,
         storage_service: StorageService,
         execution_manager: ExecutionManager,
+        openapi_metadata_service: OpenAPIMetadataService | None = None,
+        sut_backend_manager: SUTBackendManager | None = None,
     ) -> None:
         self._projects = project_repository
         self._code_runs = code_repository
         self._runtime_runs = runtime_repository
         self._storage = storage_service
         self._execution = execution_manager
+        self._openapi = openapi_metadata_service or OpenAPIMetadataService()
+        self._sut_backend = (
+            sut_backend_manager or SUTBackendManager(self._openapi)
+        )
 
     def run(
         self, *, project_id: uuid.UUID,
@@ -59,6 +75,12 @@ class RuntimeValidationService:
         base_url: str, test_case_ids: list[str] | None,
         timeout_seconds: int,
     ) -> RuntimeValidationRun:
+        normalized_base_url = base_url.rstrip("/")
+        if normalized_base_url != SUT_BASE_URL:
+            raise RuntimeArtifactNotReadyError(
+                f"Runtime Validation target is fixed at {SUT_BASE_URL}."
+            )
+        base_url = SUT_BASE_URL
         project = self._projects.get_by_id(project_id)
         if project is None:
             raise RuntimeProjectNotFoundError("Project not found")
@@ -75,10 +97,88 @@ class RuntimeValidationService:
         ):
             raise RuntimeArtifactNotReadyError("Stage 6 source run is not completed")
         result = source_run.result or {}
+        project_directory = self._storage.resolve_project_directory(
+            project_id, project.storage_path
+        )
+        source_directory = project_directory / "source"
+        logger.warning(
+            "Runtime Validation SUT startup diagnostics: project_id=%s "
+            "stored_project_path=%s resolved_project_root=%s "
+            "resolved_source_directory=%s source_directory_exists=%s",
+            project_id,
+            project.storage_path,
+            project_directory.resolve(),
+            source_directory.resolve(),
+            source_directory.is_dir(),
+        )
+        try:
+            lease = self._sut_backend.ensure_running(
+                source_directory,
+                expected_endpoints=self._expected_endpoints(result),
+                timeout_seconds=30,
+            )
+        except SUTBackendStartupError as error:
+            raise RuntimeArtifactNotReadyError(str(error)) from error
+        with lease:
+            return self._run_against_backend(
+                project_id=project_id,
+                project_directory=project_directory,
+                source_run=source_run,
+                result=result,
+                openapi_document=lease.document,
+                base_url=base_url,
+                test_case_ids=test_case_ids,
+                timeout_seconds=timeout_seconds,
+            )
+
+    @staticmethod
+    def _expected_endpoints(result: dict) -> list[dict]:
+        endpoints = result.get("api_endpoints", [])
+        if isinstance(endpoints, list) and endpoints:
+            return [
+                item for item in endpoints if isinstance(item, dict)
+            ]
+        plan = result.get("runtime_execution_plan", {})
+        targets = plan.get("targets", []) if isinstance(plan, dict) else []
+        return [
+            {
+                "route": target.get("route"),
+                "method": target.get("http_method"),
+            }
+            for target in targets
+            if isinstance(target, dict)
+            and target.get("route")
+            and target.get("http_method")
+        ]
+
+    def _run_against_backend(
+        self,
+        *,
+        project_id: uuid.UUID,
+        project_directory,
+        source_run,
+        result: dict,
+        openapi_document: dict,
+        base_url: str,
+        test_case_ids: list[str] | None,
+        timeout_seconds: int,
+    ) -> RuntimeValidationRun:
         plan_payload = result.get("runtime_execution_plan")
         preparation_failures: list[dict] = []
         if plan_payload is not None:
             plan = RuntimeExecutionPlan.model_validate(plan_payload)
+            completed_targets, openapi_error = self._openapi.complete(
+                plan.targets,
+                base_url=SUT_BASE_URL,
+                timeout_seconds=timeout_seconds,
+                document=openapi_document,
+            )
+            if openapi_error:
+                completed_targets = [
+                    self._backend_unavailable(target, openapi_error)
+                    for target in completed_targets
+                ]
+            plan = plan.model_copy(update={"targets": completed_targets})
             test_cases, preparation_failures = self._from_runtime_plan(plan)
             available_ids = {target.test_case_id for target in plan.targets}
         else:
@@ -120,9 +220,6 @@ class RuntimeValidationService:
         )
         try:
             self._runtime_runs.mark_running(run)
-            project_directory = self._storage.resolve_project_directory(
-                project_id, project.storage_path
-            )
             outcome = self._execution.execute(
                 source_directory=project_directory / "source",
                 test_cases=test_cases,
@@ -167,7 +264,7 @@ class RuntimeValidationService:
             retried = self.run(
                 project_id=source_run.project_id,
                 code_understanding_run_id=source_run.id,
-                base_url=previous.base_url,
+                base_url=SUT_BASE_URL,
                 test_case_ids=None,
                 timeout_seconds=timeout_seconds,
             )
@@ -192,7 +289,11 @@ class RuntimeValidationService:
         executable: list[RuntimeExecutionTarget] = []
         failures: list[dict] = []
         for target in plan.targets:
-            issues = target.issues or global_issues.get(target.test_case_id, [])
+            issues = (
+                target.issues
+                if target.executable or target.issues
+                else global_issues.get(target.test_case_id, [])
+            )
             if target.executable and not issues:
                 executable.append(target)
                 continue
@@ -210,9 +311,13 @@ class RuntimeValidationService:
                 }]
             failures.append({
                 "test_case_id": target.test_case_id,
-                "runtime_status": "NotExecutable",
+                "runtime_status": "Skipped",
                 "expected_result": {
                     "source": "Runtime Preparation",
+                    "classification": (
+                        target.classification.value
+                        if target.classification is not None else None
+                    ),
                     "issues": reasons,
                 },
                 "actual_result": None,
@@ -223,6 +328,24 @@ class RuntimeValidationService:
                 "execution_time_ms": 0.0,
             })
         return executable, failures
+
+    @staticmethod
+    def _backend_unavailable(
+        target: RuntimeExecutionTarget, message: str
+    ) -> RuntimeExecutionTarget:
+        if target.executable and not target.issues:
+            return target
+        classification = target.classification
+        if classification is not None and classification.value != "HTTP":
+            return target
+        updated = target.model_copy(deep=True)
+        updated.executable = False
+        updated.issues.append(RuntimePreparationIssue(
+            test_case_id=updated.test_case_id,
+            code="backend_unavailable",
+            message=message,
+        ))
+        return updated
 
     @staticmethod
     def _include_runtime_prerequisites(

@@ -114,7 +114,8 @@ def _get_structured_output_client(
 
 
 def get_code_understanding_agent() -> CodeUnderstandingAgent:
-    return CodeUnderstandingAgent(_get_structured_output_client())
+    """Build deterministic Stage 3A without requiring an LLM provider."""
+    return CodeUnderstandingAgent()
 
 
 CodeUnderstandingAgentDependency = Annotated[

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.agents.code_understanding.client import (
     AllProvidersExhaustedError,
+    ProviderTokenBudgetError,
     TruncatedStructuredResponseError,
 )
 from ...schemas.enums import Category
@@ -105,7 +106,10 @@ class TestGenerationAgent:
             "categories": [item.value for item in Category],
         }
 
-    def _call_llm(self, prompt: str, estimated_cases: int = 1) -> str:
+    def _call_llm(
+        self, prompt: str, estimated_cases: int = 1, *,
+        capacity_aware: bool = False,
+    ) -> str:
         if self._client is None:
             raise TestGenerationError("A test-generation client is required")
         try:
@@ -117,7 +121,17 @@ class TestGenerationAgent:
                 estimated_cases,
                 self._completion_budget(estimated_cases),
             )
-            response = self._client.generate_structured(
+            capacity_method = getattr(
+                type(self._client),
+                "generate_structured_capacity_aware",
+                None,
+            )
+            method = (
+                self._client.generate_structured_capacity_aware
+                if capacity_aware and callable(capacity_method)
+                else self._client.generate_structured
+            )
+            response = method(
                 system_prompt=TEST_GENERATION_SYSTEM_PROMPT,
                 user_prompt=prompt,
                 response_model=TEST_GENERATION_RESPONSE_MODEL,
@@ -134,6 +148,10 @@ class TestGenerationAgent:
             ) from error
         except AllProvidersExhaustedError as error:
             raise TestGenerationProviderExhaustedError(error.reason) from error
+        except ProviderTokenBudgetError as error:
+            raise TestGenerationProviderExhaustedError(
+                "provider_token_budget_exhausted"
+            ) from error
         except Exception as error:
             logger.exception("Test-generation provider failed")
             raise TestGenerationError("Test-generation provider failed") from error
@@ -160,7 +178,17 @@ class TestGenerationAgent:
         self, stage3_payload: dict[str, Any], categories: list[str] | None = None
     ) -> dict[str, Any]:
         if "regeneration_plan" in stage3_payload:
-            return self._generate_single(stage3_payload, categories)
+            try:
+                return self._generate_single(stage3_payload, categories)
+            except TestGenerationProviderExhaustedError as error:
+                logger.warning(
+                    "Stage 6 regeneration providers exhausted; preserving "
+                    "the evaluated suite reason=%s",
+                    error.reason,
+                )
+                return self._partial_result(
+                    stage3_payload, reason=error.reason
+                )
         batches = self._generation_batches(stage3_payload)
         if len(batches) == 1:
             return self._generate_scope_with_split(batches[0], categories)
@@ -382,7 +410,9 @@ class TestGenerationAgent:
             or 1
         )
         generated = self._parse_llm_output(
-            self._call_llm(prompt, estimated_cases)
+            self._call_llm(
+                prompt, estimated_cases, capacity_aware=is_regeneration
+            )
         )
         logger.info(
             "Test generation completed existing_test_cases=%d "
@@ -685,6 +715,28 @@ class TestGenerationAgent:
             "grounding": grounding,
             "feedback": feedback,
         }
+
+    def estimate_regeneration_prompt_tokens(
+        self, payload: dict[str, Any]
+    ) -> int:
+        """Estimate the exact compact Stage 6 regeneration prompt size."""
+        prompt_payload = {
+            "regeneration_feedback": self._regeneration_context(payload),
+            "existing_test_case_count": payload.get(
+                "existing_test_case_count", 0
+            ),
+            "requested_regenerated_count": payload.get(
+                "requested_regenerated_count",
+                len(payload.get("regeneration_plan", {}).get("actions", [])),
+            ),
+        }
+        categories = payload.get("regeneration_plan", {}).get(
+            "missing_categories", []
+        )
+        prompt = self._prompt_builder.build_prompt(
+            prompt_payload, categories
+        )
+        return max(1, len(prompt.encode("utf-8")) // 4)
 
     def _tag_completion_requirements(
         self, cases: list[TestCase], gaps: list[dict[str, str]]

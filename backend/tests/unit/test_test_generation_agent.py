@@ -15,6 +15,7 @@ from app.agents.semantic_verification.agent import (
     TestVerificationAgent as VerificationAgent,
 )
 from app.agents.code_understanding.client import (
+    AllProvidersExhaustedError,
     ResilientStructuredOutputClient,
     TruncatedStructuredResponseError,
 )
@@ -838,6 +839,34 @@ def test_regeneration_context_removes_evidence_and_keeps_required_feedback() -> 
         "target_symbol": "create_project",
     }]
     assert "verification_evidence" not in context["feedback"][0]
+
+
+def test_stage6_provider_exhaustion_returns_recoverable_partial_result() -> None:
+    class ExhaustedProvider:
+        def generate_structured_capacity_aware(self, **kwargs):
+            error = RuntimeError("cooldown")
+            raise AllProvidersExhaustedError(
+                "all_providers_rate_limited", last_error=error
+            )
+
+        def generate_structured(self, **kwargs):
+            raise AssertionError("Stage 6 must use capacity-aware routing")
+
+    result = GenerationAgent(client=ExhaustedProvider()).generate({
+        "regeneration_plan": {
+            **_plan(),
+            "actions": [{
+                "action": "UPDATE",
+                "test_case_id": "TC-2",
+                "category": None,
+            }],
+        },
+        "test_cases_to_improve": [_case(id="TC-2")],
+    })
+
+    assert result["generated_test_cases"] == []
+    assert result["generation_status"] == "partial_coverage_incomplete"
+    assert result["generation_reason"] == "all_providers_rate_limited"
 
 
 def test_generation_prompt_selects_only_related_grounding() -> None:

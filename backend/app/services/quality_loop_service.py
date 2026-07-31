@@ -43,6 +43,7 @@ class QualityLoopService:
         max_iterations: int = MAX_QUALITY_ITERATIONS,
         minimum_improvement_delta: float = 2,
         regeneration_batch_size: int = 12,
+        regeneration_prompt_token_limit: int = 6_000,
         max_regeneration_batches_per_iteration: int = (
             MAX_REGENERATION_BATCHES_PER_ITERATION
         ),
@@ -56,6 +57,9 @@ class QualityLoopService:
         )
         self._minimum_improvement_delta = minimum_improvement_delta
         self._regeneration_batch_size = max(1, regeneration_batch_size)
+        self._regeneration_prompt_token_limit = max(
+            1_000, regeneration_prompt_token_limit
+        )
         self._max_regeneration_batches_per_iteration = max(
             1, max_regeneration_batches_per_iteration
         )
@@ -71,6 +75,9 @@ class QualityLoopService:
             "max_iterations": self._max_iterations,
             "minimum_improvement_delta": self._minimum_improvement_delta,
             "regeneration_batch_size": self._regeneration_batch_size,
+            "regeneration_prompt_token_limit": (
+                self._regeneration_prompt_token_limit
+            ),
             "max_regeneration_batches_per_iteration": (
                 self._max_regeneration_batches_per_iteration
             ),
@@ -478,9 +485,14 @@ class QualityLoopService:
         dict[str, Any], int, bool, list[RegenerationAction]
     ]:
         actions = list(plan.actions)
-        batches = [
+        count_batches = [
             actions[index:index + self._regeneration_batch_size]
             for index in range(0, len(actions), self._regeneration_batch_size)
+        ] or [[]]
+        batches = [
+            sized
+            for batch in count_batches
+            for sized in self._prompt_sized_batches(payload, plan, batch)
         ] or [[]]
         generated: list[dict[str, Any]] = []
         total = 0
@@ -565,6 +577,48 @@ class QualityLoopService:
             batch_limit_reached,
             executed_actions,
         )
+
+    def _prompt_sized_batches(
+        self,
+        payload: dict[str, Any],
+        plan: RegenerationPlan,
+        actions: list[RegenerationAction],
+    ) -> list[list[RegenerationAction]]:
+        estimator = getattr(
+            self._generator, "estimate_regeneration_prompt_tokens", None
+        )
+        if not callable(estimator) or not actions:
+            return [actions]
+        batches: list[list[RegenerationAction]] = []
+        current: list[RegenerationAction] = []
+        for action in actions:
+            candidate = [*current, action]
+            candidate_plan = plan.model_copy(update={"actions": candidate})
+            candidate_payload = {
+                **payload,
+                "regeneration_plan": candidate_plan.model_dump(mode="json"),
+                "requested_regenerated_count": len(candidate),
+            }
+            estimate = estimator(candidate_payload)
+            if (
+                isinstance(estimate, int)
+                and estimate > self._regeneration_prompt_token_limit
+                and current
+            ):
+                batches.append(current)
+                current = [action]
+            else:
+                current = candidate
+        if current:
+            batches.append(current)
+        if len(batches) > 1:
+            logger.info(
+                "Stage 6 prompt-aware batching actions=%d batches=%d "
+                "prompt_token_limit=%d",
+                len(actions), len(batches),
+                self._regeneration_prompt_token_limit,
+            )
+        return batches
 
     @staticmethod
     def _evaluator_result(value: Any) -> QualityEvaluation:

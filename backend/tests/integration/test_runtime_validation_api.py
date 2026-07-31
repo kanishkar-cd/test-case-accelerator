@@ -35,7 +35,7 @@ def test_upload_then_runtime_validation_persists_and_reports(client, project_fac
     run = Mock(
         id=run_id, project_id=project.id, source_stage_run_id=source_id,
         status=RuntimeValidationStatus.COMPLETED, execution_mode="managed",
-        base_url="http://127.0.0.1:8000", duration_ms=12.5,
+        base_url="http://127.0.0.1:8001", duration_ms=12.5,
         summary={"passed": 1, "failed": 0, "skipped": 0, "not_executable": 0, "total": 1, "pass_rate": 100},
         error_message=None, created_at=now, started_at=now, finished_at=now,
     )
@@ -56,7 +56,7 @@ def test_upload_then_runtime_validation_persists_and_reports(client, project_fac
 
     created = client.post(
         f"/projects/{project.id}/runtime-validation",
-        json={"code_understanding_run_id": str(source_id), "base_url": "http://127.0.0.1:8000"},
+        json={"code_understanding_run_id": str(source_id)},
     )
     fetched = client.get(f"/runtime-validations/{run_id}")
     reported = client.get(f"/runtime-validations/{run_id}/report")
@@ -65,7 +65,9 @@ def test_upload_then_runtime_validation_persists_and_reports(client, project_fac
     assert fetched.json()["status"] == "completed"
     assert reported.status_code == 200
     assert reported.json()["results"][0]["runtime_status"] == "Passed"
-    service.run.assert_called_once()
+    assert service.run.call_args.kwargs["base_url"] == (
+        "http://127.0.0.1:8001"
+    )
     service.get_report.assert_called_once_with(run_id)
 
 
@@ -73,19 +75,11 @@ def test_runtime_validation_report_preserves_preparation_failures(
     client, project_factory,
 ) -> None:
     project = project_factory()
-    now = datetime.now(UTC)
     run_id, source_id = uuid.uuid4(), uuid.uuid4()
     summary = {
         "passed": 1, "failed": 0, "skipped": 0, "not_executable": 1,
         "runtime_preparation_failures": 1, "total": 2, "pass_rate": 50,
     }
-    run = Mock(
-        id=run_id, project_id=project.id, source_stage_run_id=source_id,
-        status=RuntimeValidationStatus.COMPLETED, execution_mode="managed",
-        base_url="http://127.0.0.1:8000", duration_ms=10,
-        summary=summary, error_message=None, created_at=now,
-        started_at=now, finished_at=now,
-    )
     report = RuntimeValidationReport(
         run_id=run_id, project_id=project.id,
         source_stage_run_id=source_id, status="completed",
