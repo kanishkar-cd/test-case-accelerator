@@ -59,6 +59,41 @@ def test_security_scan_persists_normalized_semgrep_json_findings() -> None:
     assert summary["total_findings"] == 1
     assert summary["by_severity"] == {"ERROR": 1}
     assert isinstance(summary["duration_ms"], int)
+    assert summary["rules_executed"] is None
+
+
+def test_security_summary_uses_explicit_semgrep_rule_timing_count() -> None:
+    payload = {"results": [], "time": {"rules": [{"id": "one"}, {"id": "two"}]}}
+
+    summary = SecurityScanService._summary(payload, [])
+
+    assert summary["rules_executed"] == 2
+
+
+def test_security_finding_preserves_native_semgrep_remediation(tmp_path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("secret = 'value'", encoding="utf-8")
+    payload = {"results": [{
+        "check_id": "jwt-hardcoded-secret",
+        "path": "app.py",
+        "start": {"line": 1},
+        "extra": {
+            "severity": "ERROR",
+            "message": "Hardcoded secret",
+            "fix": "Read the JWT secret from an environment variable.",
+            "metadata": {"technology": ["jwt"]},
+        },
+    }]}
+
+    finding = SecurityScanService(Mock(), Mock(), Mock(), Mock())._findings(
+        payload, source
+    )[0]
+
+    assert finding["metadata"]["_testforge_native_remediation"] == (
+        "Read the JWT secret from an environment variable."
+    )
+    assert payload["results"][0]["extra"]["metadata"] == {"technology": ["jwt"]}
 
 
 def test_semgrep_runner_rejects_non_json_output(monkeypatch) -> None:

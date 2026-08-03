@@ -98,6 +98,45 @@ def test_preparation_defaults_empty_get_status_to_200() -> None:
     assert plan.issues == []
 
 
+def test_preparation_orders_crud_creator_and_replaces_hardcoded_identifier() -> None:
+    suite = [
+        _case("TC-GET", {"symbol": "get_item"}),
+        _case("TC-CREATE", {"symbol": "create_item"}),
+    ]
+    stage3 = {"api_endpoints": [
+        {
+            "route": "/items/{item_id}",
+            "method": "GET",
+            "handler": "get_item",
+            "expected_http_status": 200,
+            "path_parameters": {"item_id": {"example": 1}},
+        },
+        {
+            "route": "/items",
+            "method": "POST",
+            "handler": "create_item",
+            "expected_http_status": 201,
+            "request_payload": {"name": "Runtime item"},
+        },
+    ]}
+
+    plan = RuntimePreparationService().prepare(suite, stage3)
+
+    assert [target.test_case_id for target in plan.targets] == [
+        "TC-CREATE",
+        "TC-GET",
+    ]
+    creator, dependent = plan.targets
+    assert creator.traceability["identifier_fields"] == ["item_id"]
+    assert dependent.path_parameters == {"item_id": "captured:item_id"}
+    assert dependent.traceability["depends_on"] == {
+        "test_case_id": "TC-CREATE",
+        "method": "POST",
+        "route": "/items",
+        "identifier_fields": ["item_id"],
+    }
+
+
 def test_preparation_reports_unresolved_payload() -> None:
     suite = [_case("TC-1", {"symbol": "create_project"})]
     stage3 = {

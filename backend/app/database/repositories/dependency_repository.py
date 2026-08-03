@@ -45,6 +45,19 @@ class DependencyRepository:
         )
         return self._session.scalar(statement)
 
+    def get_latest_by_project_id(
+        self,
+        project_id: uuid.UUID,
+    ) -> DependencyRun | None:
+        """Return the latest run regardless of status for workflow inspection."""
+        statement = (
+            select(DependencyRun)
+            .where(DependencyRun.project_id == project_id)
+            .order_by(DependencyRun.created_at.desc(), DependencyRun.id.desc())
+            .limit(1)
+        )
+        return self._session.scalar(statement)
+
     def complete(self, run: DependencyRun, metadata: list[FileMetadata]) -> None:
         run.files.extend(
             DiscoveredFile(

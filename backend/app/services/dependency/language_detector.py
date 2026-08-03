@@ -8,7 +8,7 @@ or simple heuristics. The actual detection logic will be added later.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 SupportedLanguage = Literal["python", "java", "javascript", "typescript", "unknown"]
 

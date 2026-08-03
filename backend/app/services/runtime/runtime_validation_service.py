@@ -15,6 +15,11 @@ from app.schemas.runtime_validation import RuntimeValidationReport
 from app.schemas.test_case import TestCase
 from app.services.ingestion.storage_service import StorageService
 from app.services.runtime.execution_manager import ExecutionManager
+from app.services.runtime.openapi_metadata_service import OpenAPIMetadataService
+from app.services.runtime.sut_backend_manager import (
+    SUT_BASE_URL,
+    SUTBackendManager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +54,16 @@ class RuntimeValidationService:
         runtime_repository: RuntimeValidationRepository,
         storage_service: StorageService,
         execution_manager: ExecutionManager,
+        openapi_metadata_service: OpenAPIMetadataService | None = None,
+        sut_backend_manager: SUTBackendManager | None = None,
     ) -> None:
         self._projects = project_repository
         self._code_runs = code_repository
         self._runtime_runs = runtime_repository
         self._storage = storage_service
         self._execution = execution_manager
+        self._openapi = openapi_metadata_service or OpenAPIMetadataService()
+        self._sut = sut_backend_manager or SUTBackendManager(self._openapi)
 
     def run(
         self, *, project_id: uuid.UUID,
@@ -93,7 +102,11 @@ class RuntimeValidationService:
                 raise RuntimeArtifactNotReadyError(
                     f"Unknown test case IDs: {', '.join(sorted(missing))}"
                 )
-            tests = [item for item in tests if self._test_case_id(item) in requested]
+            selected_ids = self._dependency_closure(tests, requested)
+            tests = [
+                item for item in tests
+                if self._test_case_id(item) in selected_ids
+            ]
             failures = [item for item in failures if item["test_case_id"] in requested]
 
         logger.info(
@@ -108,13 +121,51 @@ class RuntimeValidationService:
         )
         try:
             self._runtime_runs.mark_running(run)
-            outcome = self._execution.execute(
-                source_directory=source_directory,
-                test_cases=tests,
-                base_url="",
-                timeout_seconds=timeout_seconds,
-                preparation_failures=failures,
-            )
+            http_targets = [
+                item for item in tests
+                if isinstance(item, RuntimeExecutionTarget)
+                and item.classification == "HTTP"
+            ]
+            if http_targets:
+                expected_endpoints = [
+                    {"route": item.route, "method": item.http_method}
+                    for item in http_targets
+                    if item.route and item.http_method
+                ]
+                with self._sut.ensure_running(
+                    source_directory,
+                    expected_endpoints=expected_endpoints,
+                    timeout_seconds=min(timeout_seconds, 30),
+                ) as lease:
+                    completed, error = self._openapi.complete(
+                        http_targets,
+                        base_url=SUT_BASE_URL,
+                        timeout_seconds=min(timeout_seconds, 15),
+                        document=lease.document,
+                    )
+                    if error:
+                        raise RuntimeArtifactNotReadyError(error)
+                    by_id = {item.test_case_id: item for item in completed}
+                    executable_tests = [
+                        by_id.get(item.test_case_id, item)
+                        if isinstance(item, RuntimeExecutionTarget) else item
+                        for item in tests
+                    ]
+                    outcome = self._execution.execute(
+                        source_directory=source_directory,
+                        test_cases=executable_tests,
+                        base_url=SUT_BASE_URL,
+                        timeout_seconds=timeout_seconds,
+                        preparation_failures=failures,
+                    )
+            else:
+                outcome = self._execution.execute(
+                    source_directory=source_directory,
+                    test_cases=tests,
+                    base_url="",
+                    timeout_seconds=timeout_seconds,
+                    preparation_failures=failures,
+                )
             self._runtime_runs.complete(
                 run, results=outcome.results, summary=outcome.summary,
                 duration_ms=outcome.duration_ms,
@@ -153,7 +204,11 @@ class RuntimeValidationService:
         executable, failures = [], []
         for target in plan.targets:
             issues = target.issues or global_issues.get(target.test_case_id, [])
-            if target.executable and target.classification == "UNIT" and not issues:
+            if (
+                target.executable
+                and target.classification in {"UNIT", "HTTP"}
+                and not issues
+            ):
                 executable.append(target)
                 continue
             reasons = [
@@ -172,6 +227,35 @@ class RuntimeValidationService:
                 "execution_time_ms": 0.0,
             })
         return executable, failures
+
+    @classmethod
+    def _dependency_closure(
+        cls,
+        tests: list[TestCase | RuntimeExecutionTarget],
+        requested: set[str],
+    ) -> set[str]:
+        """Include prerequisite creators when callers select dependent tests."""
+        selected = set(requested)
+        targets = {
+            item.test_case_id: item for item in tests
+            if isinstance(item, RuntimeExecutionTarget)
+        }
+        changed = True
+        while changed:
+            changed = False
+            for case_id in list(selected):
+                target = targets.get(case_id)
+                if target is None:
+                    continue
+                dependency = target.traceability.get("depends_on", {})
+                dependency_id = (
+                    dependency.get("test_case_id")
+                    if isinstance(dependency, dict) else None
+                )
+                if dependency_id in targets and dependency_id not in selected:
+                    selected.add(dependency_id)
+                    changed = True
+        return selected
 
     def retry_pipeline(
         self, source_run_id: uuid.UUID, *, timeout_seconds: int = 120

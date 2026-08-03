@@ -504,6 +504,13 @@ class SecurityScanService:
             metadata = extra.get("metadata") or {}
             if not isinstance(metadata, dict):
                 metadata = {}
+            else:
+                metadata = dict(metadata)
+            native_remediation = extra.get("fix") or extra.get("remediation")
+            if native_remediation:
+                metadata["_testforge_native_remediation"] = str(
+                    native_remediation
+                )
             raw_path = Path(result_path)
             resolved_path = (
                 raw_path.resolve()
@@ -613,6 +620,22 @@ class SecurityScanService:
             unsupported_files += len(unreported_files)
         category_counts = Counter(item["category"] for item in diagnostics)
         scanner_errors = category_counts["scanner_failure"] + skipped_failures
+        rules_executed = None
+        time_payload = payload.get("time")
+        if isinstance(time_payload, dict) and "rules" in time_payload:
+            rules = time_payload["rules"]
+            if isinstance(rules, (list, dict)):
+                rules_executed = len(rules)
+        elif "rules" in payload and isinstance(payload["rules"], (list, dict)):
+            rules_executed = len(payload["rules"])
+        else:
+            stats = payload.get("stats")
+            if isinstance(stats, dict) and "rules" in stats:
+                rules = stats["rules"]
+                if isinstance(rules, int) and rules >= 0:
+                    rules_executed = rules
+                elif isinstance(rules, (list, dict)):
+                    rules_executed = len(rules)
         return {
             "total_findings": len(findings),
             "by_severity": dict(Counter(item["severity"] for item in findings)),
@@ -630,4 +653,6 @@ class SecurityScanService:
                 str(payload["version"]) if payload.get("version") else None
             ),
             "duration_ms": duration_ms,
+            "rules_executed": rules_executed,
+            "raw_semgrep_json": payload,
         }

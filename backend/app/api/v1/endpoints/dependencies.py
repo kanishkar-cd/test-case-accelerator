@@ -10,6 +10,7 @@ from app.schemas.dependency import DependencyResponse, DependencyRunDetail
 from app.services.dependency.dependency_service import (
     NoSupportedSourceFilesError,
 )
+from app.services.dependency.analysis_summary import build_dependency_analysis
 
 router = APIRouter(tags=["dependencies"])
 
@@ -67,6 +68,7 @@ def get_dependency_run(
         project_path=run.project_path,
         status=run.status,
         files=run.files,
+        analysis=build_dependency_analysis(run.files),
     )
 
 
@@ -93,4 +95,5 @@ def get_latest_dependency_run(
         project_path=run.project_path,
         status=run.status,
         files=run.files,
+        analysis=build_dependency_analysis(run.files),
     )

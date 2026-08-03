@@ -1,4 +1,5 @@
 import uuid
+from typing import Any
 from datetime import datetime
 from typing import Annotated
 
@@ -57,6 +58,7 @@ class ProjectResponse(ProjectBase):
     status: ProjectStatus
     created_at: datetime
     updated_at: datetime
+    ingestion_metadata: dict[str, Any] | None = None
 
 
 class ProjectListResponse(BaseModel):

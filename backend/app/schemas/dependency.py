@@ -10,6 +10,7 @@ from __future__ import annotations
 from enum import Enum as PyEnum
 from pydantic import BaseModel, Field
 from uuid import UUID
+from typing import Any
 
 from app.schemas.file_metadata import FileMetadata
 
@@ -47,3 +48,4 @@ class DependencyRunDetail(DependencyResponse):
     project_id: UUID
     project_path: str
     files: list[FileMetadata]
+    analysis: dict[str, Any] = Field(default_factory=dict)

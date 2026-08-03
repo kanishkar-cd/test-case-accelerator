@@ -13,7 +13,13 @@ def test_completed_workflow_can_force_rerun_from_test_generation(
 ) -> None:
     project = project_factory()
     now = datetime.now(UTC)
-    dependency_run = Mock(id=uuid.uuid4(), status="completed")
+    dependency_run = Mock(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        project_path="projects/example/source",
+        status="completed",
+        files=[],
+    )
     security_run = Mock(
         id=uuid.uuid4(),
         project_id=project.id,
@@ -30,6 +36,10 @@ def test_completed_workflow_can_force_rerun_from_test_generation(
         id=uuid.uuid4(),
         status="completed",
         result=None,
+        failed_stage=None,
+        failure_reason=None,
+        retry_count=0,
+        last_successful_stage="stage_3",
     )
     project_repository = Mock()
     project_repository.get_by_id.return_value = project

@@ -11,6 +11,7 @@ export interface Project {
   status: ProjectStatus
   created_at: string
   updated_at: string
+  ingestion_metadata?: Record<string, unknown> | null
 }
 
 export interface ProjectList { items: Project[]; total: number }
@@ -21,6 +22,7 @@ export interface FileMetadata {
 }
 export interface DependencyRun extends DependencyResponse {
   project_id: string; project_path: string; files: FileMetadata[]
+  analysis?: Record<string, unknown>
 }
 export interface SecurityFinding {
   id: string; rule_id: string; severity: string; cwe: string[]; owasp: string[]
@@ -38,6 +40,8 @@ export interface SecurityScan {
     unsupported_files: number; skipped_files: number; skipped_by_reason: Record<string, number>
     diagnostics: SecurityScanDiagnostic[]; engine: string; engine_version?: string | null
     duration_ms?: number | null
+    rules_executed?: number | null
+    raw_semgrep_json?: Record<string, unknown> | null
   } | null
   error_message: string | null; retry_count: number
   created_at: string; started_at: string | null; finished_at: string | null
@@ -58,6 +62,8 @@ export interface Stage3Result {
   classes?: Array<Record<string, unknown>>
   symbol_table?: Array<Record<string, unknown>>
   call_graph?: Array<Record<string, unknown>>
+  dependency_graph?: Array<Record<string, unknown>>
+  repository_behavior?: Record<string, unknown> | null
   security_findings?: Array<Record<string, unknown>>
   components: Array<Record<string, unknown>>
   entrypoints: Array<Record<string, unknown>>
@@ -101,6 +107,12 @@ export interface TestCase {
   priority: string; severity: string; preconditions: string[]; steps: string[]
   expected_results: string[]; requirement_ids: string[]; business_rule_ids: string[]
   traceability?: Record<string, unknown> | null
+  unit_test?: {
+    module: string; symbol: string; file: string; is_async: boolean
+    parameters: string[]; fixture_names: string[]; patches: string[]
+    arguments: Record<string, unknown>; expected_exception?: string | null
+    generated_code: string
+  } | null
 }
 export interface TestGeneration {
   generated_test_cases: TestCase[]
@@ -199,14 +211,14 @@ export interface RuntimeValidationReport {
 
 export interface WorkflowResponse {
   project: Project
-  security_scan: SecurityScan
-  dependency: {
-    run_id: string
-    status: string
-  }
-  pipeline: {
-    run_id: string
-    status: string
-    result: Record<string, unknown> | null
-  }
+  current_stage: 'stage_1' | 'stage_2' | 'stage_3' | 'stage_4'
+  status: 'running' | 'completed' | 'waiting_for_approval' | 'failed'
+  completed_stage: 'stage_1' | 'stage_2' | 'stage_3' | 'stage_4' | null
+  next_stage: 'stage_1' | 'stage_2' | 'stage_3' | 'stage_4' | null
+  security_scan: SecurityScan | null
+  dependency: DependencyRun | null
+  pipeline: UnderstandingResponse | null
+  generation: TestGeneration | null
+  error: string | null
+  logs: string[]
 }

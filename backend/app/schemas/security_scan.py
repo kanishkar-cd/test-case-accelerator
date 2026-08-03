@@ -29,6 +29,8 @@ class SecurityScanSummary(BaseModel):
     engine: str = "semgrep"
     engine_version: str | None = None
     duration_ms: int | None = None
+    rules_executed: int | None = None
+    raw_semgrep_json: dict | None = None
 
 
 class SecurityFindingResponse(BaseModel):

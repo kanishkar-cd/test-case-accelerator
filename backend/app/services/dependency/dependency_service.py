@@ -107,3 +107,7 @@ class DependencyService:
         return self._dependency_repository.get_latest_completed_by_project_id(
             project_id
         )
+
+    def get_latest_workflow_run(self, project_id: uuid.UUID) -> DependencyRun | None:
+        """Return the latest Stage 2 attempt, including failed attempts."""
+        return self._dependency_repository.get_latest_by_project_id(project_id)

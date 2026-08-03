@@ -36,6 +36,7 @@ class RuntimePreparationService:
             )
             for item in optimized_test_suite
         ]
+        targets = self._plan_http_dependencies(targets)
         issues = [
             issue for target in targets for issue in target.issues
         ]
@@ -47,6 +48,74 @@ class RuntimePreparationService:
             prepared_tests=prepared,
             unresolved_tests=len(targets) - prepared,
         )
+
+    @classmethod
+    def _plan_http_dependencies(
+        cls,
+        targets: list[RuntimeExecutionTarget],
+    ) -> list[RuntimeExecutionTarget]:
+        """Order CRUD targets and replace guessed IDs with capture references."""
+        creators = [
+            target for target in targets
+            if target.classification == RuntimeTestClassification.HTTP
+            and target.executable
+            and target.http_method == "POST"
+            and target.route
+        ]
+        prerequisites: list[RuntimeExecutionTarget] = []
+        independent: list[RuntimeExecutionTarget] = []
+        dependent: list[RuntimeExecutionTarget] = []
+        creator_fields: dict[str, set[str]] = {}
+        for target in targets:
+            if target in creators:
+                prerequisites.append(target)
+                continue
+            placeholders = re.findall(
+                r"\{([^{}:]+)(?::[^{}]+)?\}", target.route or ""
+            )
+            creator = next(
+                (
+                    item for item in creators
+                    if cls._resource_root(item.route or "")
+                    == cls._resource_root(target.route or "")
+                ),
+                None,
+            )
+            if not placeholders or creator is None or target.http_method not in {
+                "GET", "PUT", "PATCH", "DELETE"
+            }:
+                independent.append(target)
+                continue
+            trace = deepcopy(target.traceability)
+            trace["depends_on"] = {
+                "test_case_id": creator.test_case_id,
+                "method": creator.http_method,
+                "route": creator.route,
+                "identifier_fields": placeholders,
+            }
+            path_parameters = dict(target.path_parameters)
+            for name in placeholders:
+                path_parameters[name] = f"captured:{name}"
+            creator_fields.setdefault(creator.test_case_id, set()).update(
+                placeholders
+            )
+            dependent.append(target.model_copy(update={
+                "path_parameters": path_parameters,
+                "traceability": trace,
+            }))
+        updated_creators = []
+        for creator in prerequisites:
+            trace = deepcopy(creator.traceability)
+            fields = sorted(creator_fields.get(creator.test_case_id, set()))
+            if fields:
+                trace["identifier_fields"] = fields
+            updated_creators.append(creator.model_copy(update={"traceability": trace}))
+        return [*updated_creators, *independent, *dependent]
+
+    @staticmethod
+    def _resource_root(route: str) -> str:
+        prefix = route.split("{", 1)[0].rstrip("/")
+        return prefix or "/"
 
     def _prepare_test(
         self,

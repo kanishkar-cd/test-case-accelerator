@@ -83,6 +83,11 @@ export function RuntimeValidationPage() {
     }
   }, [loadReport])
 
+  useEffect(() => {
+    const runId = sessionStorage.getItem(`testforge-runtime-run:${id}`)
+    if (runId) void pollRun(runId)
+  }, [id, pollRun])
+
   const start = async () => {
     const normalizedUrl = baseUrl.trim().replace(/\/$/, '')
     if (!validateBaseUrl(normalizedUrl)) { setError('Enter a valid HTTP or HTTPS base URL.'); return }

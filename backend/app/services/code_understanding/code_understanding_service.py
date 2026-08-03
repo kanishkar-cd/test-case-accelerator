@@ -624,6 +624,33 @@ class CodeUnderstandingService:
                 )
         return generation
 
+    def retry_test_generation(
+        self,
+        project_id: uuid.UUID,
+        code_understanding_run_id: uuid.UUID,
+    ) -> dict:
+        """Retry only Stage 4 while preserving the completed Stage 3 artifact."""
+        run = self._code_understanding_repository.get_by_id(
+            code_understanding_run_id
+        )
+        if run is None or run.project_id != project_id:
+            raise CodeUnderstandingRunNotFoundError(
+                "Code-understanding run not found"
+            )
+        if (
+            run.status != CodeUnderstandingStatus.FAILED
+            or run.failed_stage != "stage_4"
+        ):
+            raise CodeUnderstandingRunNotReadyError(
+                "Only a failed Stage 4 run can be retried"
+            )
+        preserved = dict(run.result or {})
+        self._code_understanding_repository.prepare_retry(run)
+        run.failed_stage = None
+        run.failure_reason = None
+        self._code_understanding_repository.complete(run, preserved)
+        return self.generate_test_cases(project_id, code_understanding_run_id)
+
     @staticmethod
     def _log_test_execution_metadata(stage: str, generation: object) -> None:
         if not isinstance(generation, dict):
@@ -1184,6 +1211,13 @@ class CodeUnderstandingService:
         return self._code_understanding_repository.get_latest_completed_by_project_id(
             project_id
         )
+
+    def get_latest_workflow_run(
+        self,
+        project_id: uuid.UUID,
+    ) -> CodeUnderstandingRun | None:
+        """Return the latest Stage 3 attempt for approval-state inspection."""
+        return self._code_understanding_repository.get_latest_by_project_id(project_id)
 
     def get_latest_pipeline_state(self, project_id: uuid.UUID) -> dict:
         if self._project_repository.get_by_id(project_id) is None:

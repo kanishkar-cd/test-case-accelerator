@@ -1,40 +1,27 @@
-import uuid
 from unittest.mock import Mock
 
-from app.dependencies.project import get_github_clone_service, get_upload_service
+from app.dependencies.project import (
+    get_github_clone_service,
+    get_project_repository,
+    get_upload_service,
+)
 from app.dependencies.workflow import get_workflow_service
 from app.main import app
 from app.services.workflow_service import WorkflowResult
 
 
-def _workflow_result(project):
-    security_run = Mock(
-        id=uuid.uuid4(),
-        project_id=project.id,
-        status="completed",
-        summary={"total_findings": 0},
-        error_message=None,
-        retry_count=0,
-        created_at=project.created_at,
-        started_at=None,
-        finished_at=None,
-        findings=[],
-    )
-    dependency_run = Mock(id=uuid.uuid4(), status="completed")
-    pipeline_run = Mock(
-        id=uuid.uuid4(),
-        status="completed",
-        result={"project_summary": "Example", "architecture": "Layered"},
-    )
-    return WorkflowResult(project, security_run, dependency_run, pipeline_run)
-
-
-def test_github_workflow_runs_stages_one_through_five(client, project_factory) -> None:
+def test_github_workflow_runs_automatically_through_stage_four(client, project_factory) -> None:
     project = project_factory()
     clone_service = Mock()
     clone_service.clone_project.return_value = project
     workflow_service = Mock()
-    workflow_service.run.return_value = _workflow_result(project)
+    workflow_service.run_through_stage_four.return_value = WorkflowResult(
+        project=project,
+        current_stage="stage_4",
+        status="waiting_for_approval",
+        completed_stage="stage_4",
+        next_stage=None,
+    )
     app.dependency_overrides[get_github_clone_service] = lambda: clone_service
     app.dependency_overrides[get_workflow_service] = lambda: workflow_service
 
@@ -48,18 +35,25 @@ def test_github_workflow_runs_stages_one_through_five(client, project_factory) -
     )
 
     assert response.status_code == 201
-    assert response.json()["project"]["id"] == str(project.id)
-    assert response.json()["dependency"]["status"] == "completed"
-    assert response.json()["pipeline"]["result"]["project_summary"] == "Example"
-    workflow_service.run.assert_called_once_with(project)
+    assert response.json()["current_stage"] == "stage_4"
+    assert response.json()["status"] == "waiting_for_approval"
+    assert response.json()["next_stage"] is None
+    workflow_service.run_through_stage_four.assert_called_once_with(project)
+    workflow_service.run.assert_not_called()
 
 
-def test_upload_workflow_runs_stages_one_through_five(client, project_factory) -> None:
+def test_upload_workflow_runs_automatically_through_stage_four(client, project_factory) -> None:
     project = project_factory()
     upload_service = Mock()
     upload_service.upload_project.return_value = project
     workflow_service = Mock()
-    workflow_service.run.return_value = _workflow_result(project)
+    workflow_service.run_through_stage_four.return_value = WorkflowResult(
+        project=project,
+        current_stage="stage_4",
+        status="waiting_for_approval",
+        completed_stage="stage_4",
+        next_stage=None,
+    )
     app.dependency_overrides[get_upload_service] = lambda: upload_service
     app.dependency_overrides[get_workflow_service] = lambda: workflow_service
 
@@ -70,8 +64,76 @@ def test_upload_workflow_runs_stages_one_through_five(client, project_factory) -
     )
 
     assert response.status_code == 201
-    assert response.json()["project"]["id"] == str(project.id)
-    workflow_service.run.assert_called_once_with(project)
+    assert response.json()["completed_stage"] == "stage_4"
+    assert response.json()["dependency"] is None
+    assert response.json()["security_scan"] is None
+    assert response.json()["pipeline"] is None
+    workflow_service.run_through_stage_four.assert_called_once_with(project)
+    workflow_service.run.assert_not_called()
+
+
+def test_continue_endpoint_executes_one_transition(client, project_factory) -> None:
+    project = project_factory()
+    project_repository = Mock()
+    project_repository.get_by_id.return_value = project
+    workflow_service = Mock()
+    workflow_service.continue_from.return_value = WorkflowResult(
+        project=project,
+        current_stage="stage_2",
+        completed_stage="stage_2",
+        next_stage="stage_3",
+    )
+    app.dependency_overrides[get_project_repository] = lambda: project_repository
+    app.dependency_overrides[get_workflow_service] = lambda: workflow_service
+
+    response = client.post(
+        f"/workflows/{project.id}/continue",
+        json={"from_stage": "stage_1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["completed_stage"] == "stage_2"
+    assert response.json()["next_stage"] == "stage_3"
+    workflow_service.continue_from.assert_called_once_with(project, "stage_1")
+
+
+def test_continue_endpoint_approves_stage_three_and_returns_stage_four(
+    client, project_factory,
+) -> None:
+    project = project_factory()
+    project_repository = Mock()
+    project_repository.get_by_id.return_value = project
+    generation = {
+        "generated_test_cases": [],
+        "coverage_summary": {},
+        "total_generated": 0,
+        "total_after_deduplication": 0,
+    }
+    workflow_service = Mock()
+    workflow_service.continue_from.return_value = WorkflowResult(
+        project=project,
+        current_stage="stage_4",
+        status="waiting_for_approval",
+        completed_stage="stage_4",
+        next_stage=None,
+        test_generation=generation,
+    )
+    app.dependency_overrides[get_project_repository] = lambda: project_repository
+    app.dependency_overrides[get_workflow_service] = lambda: workflow_service
+
+    response = client.post(
+        f"/workflows/{project.id}/continue",
+        json={"from_stage": "stage_3"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["completed_stage"] == "stage_4"
+    assert response.json()["generation"] == {
+        **generation,
+        "generation_status": "complete",
+        "uncovered_requirements": [],
+    }
+    workflow_service.continue_from.assert_called_once_with(project, "stage_3")
 
 
 def test_openapi_exposes_workflow_and_independent_stage_routes(client) -> None:
@@ -79,8 +141,8 @@ def test_openapi_exposes_workflow_and_independent_stage_routes(client) -> None:
 
     assert "/workflows/upload" in paths
     assert "/workflows/github" in paths
+    assert "/workflows/{project_id}/continue" in paths
+    assert "/workflows/{project_id}/state" in paths
     assert "/projects/upload" in paths
     assert "/projects/{project_id}/dependencies" in paths
     assert "/projects/{project_id}/understand" in paths
-    assert "/projects/{project_id}/generate-test-cases" in paths
-    assert "/projects/{project_id}/verify-test-cases" in paths

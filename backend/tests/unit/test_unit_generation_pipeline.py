@@ -277,7 +277,7 @@ def test_stage5_cache_fingerprint_tracks_unit_rule_contract():
         client=None
     ).cache_fingerprint()
 
-    assert fingerprint["rule_engine_version"] == "unit-contract-v2"
+    assert fingerprint["rule_engine_version"] == "unit-contract-v3"
 
 
 def test_stage4_variants_are_not_stage5_duplicates():

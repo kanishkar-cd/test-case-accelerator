@@ -30,6 +30,8 @@ from unittest.mock import patch
 from uuid import UUID
 
 RESULT_DIRECTORY = Path({result_directory!r})
+BASE_URL = {base_url!r}.rstrip("/")
+CAPTURED_IDENTIFIERS = {{}}
 PROJECT_ROOT = Path(
     os.environ.get("TESTFORGE_RUNTIME_SOURCE_ROOT", Path.cwd())
 ).resolve()
@@ -220,6 +222,80 @@ def _unit_arguments(target, dependency_mock):
 def _record(case_id, value):
     path = RESULT_DIRECTORY / f"{{case_id}}.json"
     path.write_text(json.dumps({{"actual_result": {{"return_value": repr(value)}}}}), encoding="utf-8")
+
+# TESTFORGE_HTTP_SUPPORT_START
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+def _json_body(response):
+    raw = response.read()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return raw.decode("utf-8", errors="replace")
+
+def _find_identifier(value, candidates):
+    if isinstance(value, dict):
+        for candidate in candidates:
+            if candidate in value and value[candidate] is not None:
+                return value[candidate]
+        for nested in value.values():
+            found = _find_identifier(nested, candidates)
+            if found is not None:
+                return found
+    if isinstance(value, list):
+        for nested in value:
+            found = _find_identifier(nested, candidates)
+            if found is not None:
+                return found
+    return None
+
+def _execute_http(case_id, method, route, expected_status, path_parameters,
+                  query_parameters, headers, payload, capture_fields):
+    resolved = dict(path_parameters)
+    for name, value in list(resolved.items()):
+        capture_name = value.split(":", 1)[1] if isinstance(value, str) and value.startswith("captured:") else name
+        if capture_name in CAPTURED_IDENTIFIERS:
+            resolved[name] = CAPTURED_IDENTIFIERS[capture_name]
+    for name in re.findall(r"{{([^{{}}:]+)(?::[^{{}}]+)?}}", route):
+        if name not in resolved or resolved[name] is None:
+            assert name in CAPTURED_IDENTIFIERS, f"Missing captured identifier: {{name}}"
+            resolved[name] = CAPTURED_IDENTIFIERS[name]
+    url = route
+    for name, value in resolved.items():
+        url = re.sub(r"{{" + re.escape(name) + r"(?::[^{{}}]+)?}}", str(value), url)
+    if query_parameters:
+        url += ("&" if "?" in url else "?") + urlencode(query_parameters)
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request_headers = dict(headers)
+    if data is not None:
+        request_headers.setdefault("Content-Type", "application/json")
+    request = Request(BASE_URL + url, data=data, headers=request_headers, method=method)
+    try:
+        response = urlopen(request, timeout=30)
+        status = response.status
+        body = _json_body(response)
+    except HTTPError as error:
+        status = error.code
+        body = _json_body(error)
+    actual = {{"status_code": status, "body": body, "url": request.full_url}}
+    (RESULT_DIRECTORY / f"{{case_id}}.json").write_text(
+        json.dumps({{"actual_result": actual}}), encoding="utf-8"
+    )
+    assert status == expected_status, f"Expected HTTP {{expected_status}}, got {{status}}: {{body}}"
+    if method == "POST" and 200 <= status < 300:
+        candidates = list(dict.fromkeys([*capture_fields, "id"]))
+        identifier = _find_identifier(body, candidates)
+        if capture_fields:
+            assert identifier is not None, "Creation response did not contain a reusable identifier: " + ", ".join(capture_fields)
+        if identifier is not None:
+            for field in candidates:
+                CAPTURED_IDENTIFIERS[field] = identifier
+    return actual
+# TESTFORGE_HTTP_SUPPORT_END
 '''.strip()
 
 
@@ -251,20 +327,36 @@ class TestFileBuilder:
         workspace: Path,
         base_url: str = "",
     ) -> TestBuildResult:
-        del base_url  # Retained in the call signature for workflow API compatibility.
         result_directory = workspace / "runtime-results"
         result_directory.mkdir(parents=True, exist_ok=True)
         blocks: list[str] = []
         executable: list[ExecutableTest] = []
         rejected: list[dict[str, Any]] = []
         used: set[str] = set()
-        for case in test_cases:
+        for case in self._ordered_cases(test_cases):
             case_id, specification = self._specification(case)
-            if specification is None:
+            http_target = self._http_target(case)
+            if specification is None and http_target is None:
                 rejected.append(self._not_executable(case_id))
                 continue
             name = self._function_name(case_id, used)
             used.add(name)
+            if specification is None:
+                assert http_target is not None
+                blocks.append(self._http_block(name, http_target, test_cases))
+                route = self._resolved_url_template(http_target)
+                executable.append(ExecutableTest(
+                    case_id=case_id,
+                    function_name=name,
+                    result_key=case_id,
+                    method=http_target.http_method or "HTTP",
+                    url=base_url.rstrip("/") + route,
+                    expected_result={
+                        "status_code": http_target.expected_http_status,
+                        "body": http_target.expected_response,
+                    },
+                ))
+                continue
             code = specification.generated_code.replace(
                 "_unit_arguments(target)", "_unit_arguments(target, dependency_mock)"
             )
@@ -290,12 +382,180 @@ class TestFileBuilder:
         test_file = None
         if blocks:
             test_file = workspace / "test_runtime_generated.py"
+            preamble = UNIT_TEST_PREAMBLE.format(
+                result_directory=str(result_directory),
+                base_url=base_url,
+            )
+            if not any(self._http_target(case) for case in test_cases):
+                start = preamble.index("# TESTFORGE_HTTP_SUPPORT_START")
+                end = preamble.index("# TESTFORGE_HTTP_SUPPORT_END")
+                preamble = (
+                    preamble[:start]
+                    + preamble[end + len("# TESTFORGE_HTTP_SUPPORT_END"):]
+                ).rstrip()
             test_file.write_text(
-                UNIT_TEST_PREAMBLE.format(result_directory=str(result_directory))
-                + "\n\n" + "\n\n".join(blocks) + "\n",
+                preamble + "\n\n" + "\n\n".join(blocks) + "\n",
                 encoding="utf-8",
             )
         return TestBuildResult(test_file, executable, rejected, result_directory)
+
+    @staticmethod
+    def _is_http(case: TestCase | RuntimeExecutionTarget) -> bool:
+        return (
+            isinstance(case, RuntimeExecutionTarget)
+            and case.classification in {None, "HTTP"}
+            and case.executable
+            and bool(case.route and case.http_method)
+            and case.expected_http_status is not None
+        )
+
+    @classmethod
+    def _http_target(
+        cls,
+        case: TestCase | RuntimeExecutionTarget,
+    ) -> RuntimeExecutionTarget | None:
+        if isinstance(case, RuntimeExecutionTarget):
+            return case if cls._is_http(case) else None
+        if case.unit_test is not None:
+            return None
+        trace = case.traceability or {}
+        route = trace.get("route")
+        method = trace.get("method")
+        expected_status = trace.get("expected_http_status", trace.get("expected_status"))
+        if not route or not method or not isinstance(expected_status, int):
+            return None
+        return RuntimeExecutionTarget(
+            test_case_id=case.id,
+            classification="HTTP",
+            route=str(route),
+            http_method=str(method).upper(),
+            expected_http_status=expected_status,
+            path_parameters=trace.get("path_parameters", {}),
+            query_parameters=trace.get("query_parameters", {}),
+            required_headers=trace.get("required_headers", {}),
+            request_payload=trace.get("request_payload"),
+            expected_response=trace.get("expected_response"),
+            executable=True,
+            traceability=trace,
+        )
+
+    @classmethod
+    def _ordered_cases(
+        cls,
+        cases: list[TestCase | RuntimeExecutionTarget],
+    ) -> list[TestCase | RuntimeExecutionTarget]:
+        """Topologically place HTTP creators before resource consumers."""
+        indexed = list(enumerate(cases))
+        creators = [
+            (index, case) for index, case in indexed
+            if isinstance(case, RuntimeExecutionTarget)
+            and case.classification in {None, "HTTP"}
+            and case.http_method == "POST"
+        ]
+
+        def priority(item: tuple[int, TestCase | RuntimeExecutionTarget]) -> tuple[int, int]:
+            index, case = item
+            if not isinstance(case, RuntimeExecutionTarget):
+                return 0, index
+            if case.http_method == "POST":
+                return 0, index
+            dependency = cls._creator_for(case, [creator for _, creator in creators])
+            return (1 if dependency is not None else 0), index
+
+        return [case for _, case in sorted(indexed, key=priority)]
+
+    @classmethod
+    def _creator_for(
+        cls,
+        target: RuntimeExecutionTarget,
+        creators: list[RuntimeExecutionTarget],
+    ) -> RuntimeExecutionTarget | None:
+        depends_on = target.traceability.get("depends_on", {})
+        if isinstance(depends_on, dict):
+            route = depends_on.get("route")
+            method = str(depends_on.get("method", "")).upper()
+            match = next(
+                (
+                    creator for creator in creators
+                    if (not route or creator.route == route)
+                    and (not method or creator.http_method == method)
+                ),
+                None,
+            )
+            if match is not None:
+                return match
+        root = cls._resource_root(target.route or "")
+        return next(
+            (
+                creator for creator in creators
+                if cls._resource_root(creator.route or "") == root
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _resource_root(route: str) -> str:
+        prefix = route.split("{", 1)[0].rstrip("/")
+        return prefix or "/"
+
+    @classmethod
+    def _capture_fields(
+        cls,
+        creator: RuntimeExecutionTarget,
+        cases: list[TestCase | RuntimeExecutionTarget],
+    ) -> list[str]:
+        configured = creator.traceability.get("identifier_fields", [])
+        fields = [str(value) for value in configured] if isinstance(configured, list) else []
+        root = cls._resource_root(creator.route or "")
+        for case in cases:
+            if not isinstance(case, RuntimeExecutionTarget):
+                continue
+            if cls._resource_root(case.route or "") != root:
+                continue
+            fields.extend(re.findall(r"\{([^{}:]+)(?::[^{}]+)?\}", case.route or ""))
+        resource = root.rsplit("/", 1)[-1].rstrip("s")
+        fields.extend(["id", f"{resource}_id"] if resource else ["id"])
+        return list(dict.fromkeys(field for field in fields if field))
+
+    @classmethod
+    def _http_block(
+        cls,
+        name: str,
+        target: RuntimeExecutionTarget,
+        cases: list[TestCase | RuntimeExecutionTarget],
+    ) -> str:
+        capture_fields = (
+            cls._capture_fields(target, cases)
+            if target.http_method == "POST" else []
+        )
+        return (
+            f"def {name}():\n"
+            "    result = _execute_http(\n"
+            f"        {target.test_case_id!r}, {target.http_method!r}, "
+            f"{target.route!r}, {target.expected_http_status!r},\n"
+            f"        {target.path_parameters!r}, {target.query_parameters!r},\n"
+            f"        {target.required_headers!r}, {target.request_payload!r}, "
+            f"{capture_fields!r},\n"
+            "    )\n"
+            "    assert result['status_code'] == "
+            f"{target.expected_http_status!r}"
+        )
+
+    @staticmethod
+    def _resolved_url_template(target: RuntimeExecutionTarget) -> str:
+        route = target.route or ""
+        for name, value in target.path_parameters.items():
+            if not (isinstance(value, str) and value.startswith("captured:")):
+                route = re.sub(
+                    r"\{" + re.escape(name) + r"(?::[^{}]+)?\}",
+                    str(value),
+                    route,
+                )
+        if target.query_parameters:
+            route += "?" + "&".join(
+                f"{name}={value}" for name, value in target.query_parameters.items()
+            )
+        return route
 
     @staticmethod
     def _specification(
@@ -320,7 +580,10 @@ class TestFileBuilder:
 
     @staticmethod
     def _not_executable(case_id: str) -> dict[str, Any]:
-        message = "Only executable Stage 4 unit-test contracts are supported"
+        message = (
+            "No executable unit contract or complete HTTP route, method, and "
+            "expected-status metadata was supplied"
+        )
         return {
             "test_case_id": case_id,
             "runtime_status": "NotExecutable",

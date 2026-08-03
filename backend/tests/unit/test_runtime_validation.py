@@ -46,7 +46,7 @@ def _case(case_id="TC-1", **trace):
     })
 
 
-def _obsolete_file_builder_compiles_http_and_marks_missing_runtime_data(tmp_path) -> None:
+def test_file_builder_compiles_http_and_marks_missing_runtime_data(tmp_path) -> None:
     result = TestFileBuilder().build(
         [_case(), _case("TC-2", route=None, method=None)],
         workspace=tmp_path,
@@ -60,7 +60,7 @@ def _obsolete_file_builder_compiles_http_and_marks_missing_runtime_data(tmp_path
     assert "route" in result.not_executable[0]["assertion_failure"]
 
 
-def _obsolete_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
+def test_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
     target = RuntimeExecutionTarget(
         test_case_id="TC-PLAN",
         route="/projects/{project_id}",
@@ -85,7 +85,7 @@ def _obsolete_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
     assert result.not_executable == []
 
 
-def _obsolete_file_builder_orders_resource_creation_before_dependent_request(
+def test_file_builder_orders_resource_creation_before_dependent_request(
     tmp_path,
 ) -> None:
     dependent = RuntimeExecutionTarget(
@@ -121,7 +121,7 @@ def _obsolete_file_builder_orders_resource_creation_before_dependent_request(
     )
 
 
-def _obsolete_generated_runtime_tests_capture_and_substitute_created_identifier(
+def test_generated_runtime_tests_capture_and_substitute_created_identifier(
     tmp_path,
 ) -> None:
     creator = RuntimeExecutionTarget(
@@ -168,10 +168,11 @@ def _obsolete_generated_runtime_tests_capture_and_substitute_created_identifier(
     assert requests[0].full_url == "http://example/users"
     assert requests[1].full_url == "http://example/users/73"
     assert "/users/1" not in requests[1].full_url
-    assert module.CAPTURED_IDENTIFIERS == {"user_id": 73}
+    assert module.CAPTURED_IDENTIFIERS["id"] == 73
+    assert module.CAPTURED_IDENTIFIERS["user_id"] == 73
 
 
-def _obsolete_generated_runtime_dependency_fails_without_created_identifier(
+def test_generated_runtime_dependency_fails_without_created_identifier(
     tmp_path,
 ) -> None:
     creator = RuntimeExecutionTarget(
@@ -206,9 +207,8 @@ def _obsolete_generated_runtime_dependency_fails_without_created_identifier(
         read=Mock(return_value=b'{"name":"Primary"}'),
     ))
 
-    getattr(module, result.executable[0].function_name)()
     with pytest.raises(AssertionError, match="account_id"):
-        getattr(module, result.executable[1].function_name)()
+        getattr(module, result.executable[0].function_name)()
 
 
 def test_pytest_runner_captures_machine_readable_result(tmp_path) -> None:

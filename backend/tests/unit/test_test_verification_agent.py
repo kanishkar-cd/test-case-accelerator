@@ -291,14 +291,72 @@ def test_malformed_provider_response_returns_partial_rule_results() -> None:
     assert result["results"][0]["status"] == "Partial"
 
 
-def test_duplicate_title_is_failed_even_when_ids_differ() -> None:
+def test_same_title_is_not_duplicate_when_behavior_differs() -> None:
     second = _case(
         id="TC-2", steps=["Different step"], expected_results=["Different result"]
     )
 
     result = VerificationAgent().verify([_case(), second], _stage3(), _sources())
 
+    assert [item["status"] for item in result["results"]] == ["Verified", "Verified"]
+    assert all(
+        not any(finding["check"] == "duplicate" for finding in item["findings"])
+        for item in result["results"]
+    )
+
+
+def test_router_and_service_symbols_are_not_duplicates() -> None:
+    router = _case(
+        id="TC-ROUTER",
+        title="Authenticate user",
+        traceability={"file": "app/routers/auth.py", "symbol": "authenticate_user"},
+    )
+    service = _case(
+        id="TC-SERVICE",
+        title="Authenticate user",
+        traceability={"file": "app/services/auth.py", "symbol": "authenticate_user"},
+    )
+    sources = [
+        {
+            "path": "app/routers/auth.py",
+            "functions": ["authenticate_user"],
+            "classes": [],
+            "content": "def authenticate_user():\n    return True\n",
+        },
+        {
+            "path": "app/services/auth.py",
+            "functions": ["authenticate_user"],
+            "classes": [],
+            "content": "def authenticate_user():\n    return True\n",
+        },
+    ]
+
+    result = VerificationAgent().verify(
+        [router, service], {"api_endpoints": []}, sources
+    )
+
+    assert all(
+        not any(finding["check"] == "duplicate" for finding in item["findings"])
+        for item in result["results"]
+    )
+
+
+def test_same_target_behavior_and_category_is_duplicate() -> None:
+    duplicate = _case(id="TC-2")
+
+    result = VerificationAgent().verify(
+        [_case(), duplicate], _stage3(), _sources()
+    )
+
     assert [item["status"] for item in result["results"]] == ["Failed", "Failed"]
+    assert all(
+        any(
+            finding["check"] == "duplicate"
+            and "same production target" in finding["detail"]
+            for finding in item["findings"]
+        )
+        for item in result["results"]
+    )
 
 
 def test_summary_counts_each_status_and_total_verified() -> None:

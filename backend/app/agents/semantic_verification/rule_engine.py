@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from collections import Counter
 from functools import lru_cache
@@ -16,7 +17,7 @@ from app.schemas.test_verification import (
     VerificationStatus,
 )
 
-RULE_ENGINE_VERSION = "unit-contract-v2"
+RULE_ENGINE_VERSION = "unit-contract-v3"
 
 
 @lru_cache(maxsize=512)
@@ -81,24 +82,53 @@ class VerificationRuleEngine:
 
     @staticmethod
     def _duplicate_ids(test_cases: list[TestCase]) -> set[str]:
-        ids = [case.id.casefold() for case in test_cases]
-        titles = [" ".join(case.title.casefold().split()) for case in test_cases]
-        steps = [
-            tuple(" ".join(step.casefold().split()) for step in case.steps)
-            for case in test_cases
-        ]
-        id_counts, title_counts, step_counts = map(Counter, (ids, titles, steps))
+        keys = [VerificationRuleEngine._duplicate_key(case) for case in test_cases]
+        key_counts = Counter(key for key in keys if key is not None)
         return {
             case.id
-            for case, case_id, title, case_steps in zip(
-                test_cases, ids, titles, steps, strict=True
-            )
-            if (
-                id_counts[case_id] > 1
-                or title_counts[title] > 1
-                or step_counts[case_steps] > 1
-            )
+            for case, key in zip(test_cases, keys, strict=True)
+            if key is not None and key_counts[key] > 1
         }
+
+    @staticmethod
+    def _duplicate_key(case: TestCase) -> tuple[Any, ...] | None:
+        """Identify only semantically equivalent tests for one source symbol."""
+        trace = case.traceability or {}
+        unit = case.unit_test
+        source_file = (
+            unit.file if unit is not None else trace.get("file") or trace.get("path")
+        )
+        symbol = (
+            unit.symbol
+            if unit is not None
+            else trace.get("symbol") or trace.get("handler")
+        )
+        module = unit.module if unit is not None else trace.get("module")
+        if not source_file or not symbol:
+            return None
+        normalized_file = str(source_file).replace("\\", "/").lstrip("./").casefold()
+        qualified_symbol = f"{module}.{symbol}" if module else str(symbol)
+        location = trace.get("line") or trace.get("source_line")
+        arguments = unit.arguments if unit is not None else trace.get("arguments", {})
+        expected_exception = (
+            unit.expected_exception if unit is not None else trace.get("expected_exception")
+        )
+        behavior = (
+            tuple(" ".join(step.casefold().split()) for step in case.steps),
+            tuple(
+                " ".join(result.casefold().split())
+                for result in case.expected_results
+            ),
+            json.dumps(arguments, sort_keys=True, default=str),
+            str(expected_exception or "").casefold(),
+        )
+        return (
+            normalized_file,
+            qualified_symbol.casefold(),
+            location,
+            case.category.value,
+            behavior,
+        )
 
     def _verify_case(
         self,
@@ -131,11 +161,19 @@ class VerificationRuleEngine:
                     "Module and callable import targets are explicit",
                 ))
         if duplicate:
+            target = (
+                f"{case.unit_test.module}.{case.unit_test.symbol}"
+                if case.unit_test is not None
+                else case.id
+            )
             findings.append(
                 self._finding(
                     "duplicate",
                     VerificationStatus.FAILED,
-                    "Test case duplicates another case",
+                    (
+                        "Duplicate semantic behavior for the same production "
+                        f"target and category: {target}"
+                    ),
                 )
             )
         uncovered_steps = (

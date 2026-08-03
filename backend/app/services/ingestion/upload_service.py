@@ -2,6 +2,7 @@ import shutil
 import stat
 import uuid
 import zipfile
+import time
 from io import SEEK_END, SEEK_SET
 from pathlib import Path
 
@@ -54,6 +55,10 @@ class UploadService:
         name: str,
         description: str | None = None,
     ) -> Project:
+        started_at = time.perf_counter()
+        uploaded_file.file.seek(0, SEEK_END)
+        archive_size = uploaded_file.file.tell()
+        uploaded_file.file.seek(0, SEEK_SET)
         self._validate_upload_size(uploaded_file)
         self._validate_zip(uploaded_file)
 
@@ -66,6 +71,17 @@ class UploadService:
 
             self._persist_archive(uploaded_file, archive_path)
             self._extract_archive(archive_path, source_directory)
+
+            from app.services.ingestion.ingestion_metadata import collect_ingestion_metadata
+            collect_ingestion_metadata(
+                project_id=project_id,
+                project_directory=project_directory,
+                source_directory=source_directory,
+                source_type="ZIP",
+                started_at=started_at,
+                archive_name=uploaded_file.filename,
+                archive_size=archive_size,
+            )
 
             project = Project(
                 id=project_id,

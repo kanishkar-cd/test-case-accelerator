@@ -27,6 +27,7 @@ from app.schemas.project import (
 )
 from app.services.ingestion.github_clone_service import GitHubCloneError
 from app.services.ingestion.project_deletion_service import ProjectDeletionError
+from app.services.ingestion.ingestion_metadata import load_ingestion_metadata
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -63,7 +64,7 @@ def upload_project(
             detail="Unable to store the uploaded project",
         ) from error
 
-    return ProjectResponse.model_validate(project)
+    return _project_response(project)
 
 
 @router.post(
@@ -103,7 +104,7 @@ def clone_github_project(
             detail="Unable to store the cloned project",
         ) from error
 
-    return ProjectResponse.model_validate(project)
+    return _project_response(project)
 
 
 @router.get(
@@ -127,7 +128,7 @@ def get_project(
             detail="Project not found",
         )
 
-    return ProjectResponse.model_validate(project)
+    return _project_response(project)
 
 
 @router.get(
@@ -146,7 +147,7 @@ def list_projects(
     except SQLAlchemyError as error:
         _raise_database_error(error)
 
-    items = [ProjectResponse.model_validate(project) for project in projects]
+    items = [_project_response(project) for project in projects]
     return ProjectListResponse(items=items, total=len(items))
 
 
@@ -184,3 +185,9 @@ def _raise_database_error(error: SQLAlchemyError) -> NoReturn:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Database operation failed",
     ) from error
+
+
+def _project_response(project) -> ProjectResponse:
+    return ProjectResponse.model_validate(project).model_copy(
+        update={"ingestion_metadata": load_ingestion_metadata(project.id)}
+    )

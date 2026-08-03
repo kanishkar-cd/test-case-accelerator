@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, securityScanErrorMessage } from '../api/client'
-import type { DependencyRun, Project, QualityLoop, SecurityScan, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState } from '../api/types'
+import type { DependencyRun, Project, QualityLoop, SecurityScan, TestGeneration, UnderstandingResponse, VerificationResult, PipelineState, WorkflowResponse } from '../api/types'
 
 export interface Artifacts {
   securityScan?: SecurityScan
@@ -13,6 +13,7 @@ export interface Artifacts {
 }
 
 export type UploadMode = 'zip' | 'github'
+export type WorkflowMode = 'quick' | 'review'
 export type JobStatus = 'running' | 'paused' | 'complete' | 'failed'
 export interface JobActivity {
   id: string
@@ -36,6 +37,9 @@ export interface PipelineJob {
   timeline: JobActivity[]
   error?: string
   pausedAfterStage3?: boolean
+  currentStage?: 'stage_1' | 'stage_2' | 'stage_3' | 'stage_4' | 'stage_5' | 'stage_6' | 'stage_7'
+  nextStage?: 'stage_1' | 'stage_2' | 'stage_3' | 'stage_4' | null
+  logs?: string[]
 }
 
 interface Activity { id: string; label: string; detail: string; at: Date }
@@ -52,16 +56,46 @@ interface AppState {
   developerMode: (projectId: string) => boolean
   setDeveloperMode: (projectId: string, enabled: boolean) => void
   continuePipeline: (project: Project) => void
+  beginApprovalWorkflow: (workflow: WorkflowResponse, mode?: WorkflowMode) => void
+  approveNextStage: (project: Project) => void
+  workflowMode: (projectId: string) => WorkflowMode
 }
 
-function reconstructJobFromState(projectId: string, projectName: string, state: PipelineState): PipelineJob | null {
+function approvalJob(workflow: WorkflowResponse): PipelineJob {
+  const number = Number(workflow.current_stage.slice(-1))
+  const label = { stage_1: 'Project upload and workspace', stage_2: 'Dependency discovery and Semgrep', stage_3: 'Code Understanding', stage_4: 'Test Generation' }[workflow.current_stage]
+  return {
+    projectId: workflow.project.id,
+    projectName: workflow.project.name,
+    stage: workflow.status === 'failed' ? `Stage ${number} failed` : workflow.status === 'waiting_for_approval' ? `Stage ${number} waiting for approval` : `Running Stage ${number}`,
+    progress: number * 25,
+    status: workflow.status === 'failed' ? 'failed' : workflow.status === 'waiting_for_approval' ? 'paused' : 'running',
+    estimatedTime: workflow.status === 'waiting_for_approval' ? 'Waiting for approval' : 'In progress',
+    iteration: 0,
+    kind: 'pipeline',
+    completionPath: '/test-cases',
+    timeline: [{
+      id: `approval-${workflow.current_stage}`,
+      label,
+      detail: workflow.status === 'failed' ? (workflow.error ?? `${label} failed.`) : `${label} completed and awaiting approval.`,
+      at: new Date(),
+      status: workflow.status === 'failed' ? 'failed' : 'complete',
+    }],
+    error: workflow.error ?? undefined,
+    currentStage: workflow.current_stage,
+    nextStage: workflow.next_stage,
+    logs: workflow.logs,
+  }
+}
+
+function reconstructJobFromState(projectId: string, projectName: string, state: PipelineState, mode: WorkflowMode = 'quick'): PipelineJob | null {
   if (!state.security_scan && !state.dependency && !state.understanding && !state.generation && !state.verification && !state.quality) {
     return null
   }
 
   let stage = 'Mapping your project structure'
   let progress = 18
-  let status: 'running' | 'complete' | 'failed' = 'running'
+  let status: 'running' | 'paused' | 'complete' | 'failed' = 'running'
   let error: string | undefined
   let iteration = 0
   
@@ -164,8 +198,9 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     })
     
     if (isDone) {
-      progress = 85
-      stage = 'Improving coverage'
+      progress = 80
+      stage = 'Stage 5 waiting for approval'
+      status = 'paused'
     }
   }
 
@@ -182,14 +217,14 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     })
     
     if (isDone) {
-      status = 'complete'
-      progress = 100
-      stage = 'Analysis complete'
+      status = mode === 'review' ? 'paused' : 'complete'
+      progress = mode === 'review' ? 92 : 100
+      stage = mode === 'review' ? 'Stage 6 waiting for approval' : 'Analysis complete'
     }
   } else if (state.verification && state.verification.results.length > 0) {
-    status = 'complete'
-    progress = 100
-    stage = 'Analysis complete'
+    status = 'paused'
+    progress = 80
+    stage = 'Stage 5 waiting for approval'
   }
 
   return {
@@ -204,6 +239,13 @@ function reconstructJobFromState(projectId: string, projectName: string, state: 
     error,
     retryAttempt: state.retry_count,
     resumedStage: state.resumed_stage ?? state.failed_stage ?? undefined,
+    currentStage: state.quality?.processing_status === 'completed' && mode === 'review' ? 'stage_6' : state.verification && !state.quality ? 'stage_5' : undefined,
+    logs: state.verification && !state.quality ? [
+      'Stage 5 semantic verification completed',
+      `Number of tests verified: ${state.verification.results.length}`,
+      'Verification duration: Not Available',
+      'Waiting for approval before Stage 6',
+    ] : undefined,
     kind: state.dependency ? 'pipeline' : 'security_scan',
     completionPath: state.dependency ? '/test-cases' : `/security-report/${projectId}`,
   }
@@ -218,6 +260,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [artifactsLoading, setArtifactsLoading] = useState(false)
   const [activities, setActivities] = useState<Activity[]>([])
   const [uploadMode, setUploadMode] = useState<UploadMode | null>(null)
+  const [workflowModes, setWorkflowModes] = useState<Record<string, WorkflowMode>>(() => {
+    try { return JSON.parse(localStorage.getItem('testforge-workflow-modes') ?? '{}') as Record<string, WorkflowMode> } catch { return {} }
+  })
   const [jobs, setJobs] = useState<Record<string, PipelineJob>>({})
   const [developerModes, setDeveloperModes] = useState<Record<string, boolean>>({})
   const developerModesRef = useRef(developerModes)
@@ -371,6 +416,65 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     )
   }
 
+  const applyApprovalResponse = (response: WorkflowResponse) => {
+    const projectId = response.project.id
+    setProjectArtifacts(projectId, {
+      securityScan: response.security_scan ?? undefined,
+      dependency: response.dependency ?? undefined,
+      understanding: response.pipeline ?? undefined,
+      generation: response.generation ?? undefined,
+    })
+    setJobs((current) => ({ ...current, [projectId]: approvalJob(response) }))
+  }
+
+  const beginApprovalWorkflow = (workflow: WorkflowResponse, mode: WorkflowMode = 'quick') => {
+    const modes = { ...workflowModes, [workflow.project.id]: mode }
+    setWorkflowModes(modes)
+    localStorage.setItem('testforge-workflow-modes', JSON.stringify(modes))
+    setActiveProjectId(workflow.project.id)
+    applyApprovalResponse(workflow)
+    record(`${workflow.completed_stage?.replace('_', ' ')} completed`, workflow.project.name)
+  }
+
+  const approveNextStage = (project: Project) => {
+    const job = jobs[project.id]
+    if (!job?.currentStage || job.status === 'running') return
+    if (job.currentStage === 'stage_4' && job.status !== 'failed') return
+    const fromStage: 'stage_1' | 'stage_2' | 'stage_3' = job.status === 'failed'
+      ? (`stage_${Math.max(1, Number(job.currentStage.slice(-1)) - 1)}` as 'stage_1' | 'stage_2' | 'stage_3')
+      : job.currentStage as 'stage_1' | 'stage_2' | 'stage_3'
+    if (job.status !== 'failed' && !job.nextStage) return
+    updateJob(project.id, {
+      status: 'running',
+      stage: job.status === 'failed' ? `Retrying ${job.currentStage.replace('_', ' ')}` : `Running ${job.nextStage?.replace('_', ' ')}`,
+      estimatedTime: 'In progress',
+    })
+    void (async () => {
+      try {
+        let response = await api.continueWorkflow(project.id, fromStage)
+        while (
+          (workflowModes[project.id] ?? 'quick') === 'quick'
+          &&
+          response.status === 'waiting_for_approval'
+          && response.current_stage !== 'stage_4'
+        ) {
+          response = await api.continueWorkflow(
+            project.id,
+            response.current_stage as 'stage_1' | 'stage_2' | 'stage_3',
+          )
+        }
+        applyApprovalResponse(response)
+        record(`${response.completed_stage?.replace('_', ' ')} completed`, project.name)
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Stage execution failed'
+        const persisted = await api.workflowState(project.id).catch(() => undefined)
+        if (persisted) applyApprovalResponse(persisted)
+        else updateJob(project.id, { status: 'failed', error: message, stage: 'Stage failed' })
+        record('Stage failed', `${project.name}: ${message}`)
+      }
+    })()
+  }
+
   const startPipeline = (project: Project) => {
     const projectId = project.id
     const securityScan = artifactsByProject[projectId]?.securityScan
@@ -472,27 +576,54 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const securityScan = current?.securityScan
     const dependency = current?.dependency
     const understanding = current?.understanding
-    if (!securityScan || !dependency || !understanding?.result) return
+    const generation = current?.generation
+    const existingVerification = current?.verification
+    const existingQuality = current?.quality
+    if (!securityScan || !dependency || !understanding?.result || !generation) return
 
     updateJob(projectId, {
-      stage: 'Designing high-value test scenarios',
-      progress: 54,
+      stage: existingVerification ? 'Improving weak coverage automatically' : 'Validating tests against your code',
+      progress: existingVerification ? 84 : 70,
       status: 'running',
       pausedAfterStage3: false,
-      estimatedTime: 'About 2 min',
+      estimatedTime: 'About 1–2 min',
     })
-    addJobActivity(projectId, 'Pipeline continued', 'Starting Stage 4 test generation.', 'active')
+    addJobActivity(projectId, existingVerification ? 'Stage 5 approved' : 'Stage 4 approved', existingVerification ? 'Starting Stage 6 quality optimization.' : 'Starting Stage 5 semantic verification.', 'active')
 
     void (async () => {
       try {
-        const generation = await api.generate(projectId, understanding.run_id)
-        setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation })
-        addJobActivity(projectId, 'Test suite drafted', `${generation.total_after_deduplication} unique test cases generated.`)
-
-        updateJob(projectId, { stage: 'Validating tests against your code', progress: 70, estimatedTime: 'About 1â€“2 min' })
-        const verification = await api.verify(projectId, understanding.run_id, generation.generated_test_cases)
-        setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation, verification })
-        addJobActivity(projectId, 'Evidence checked', `${verification.summary.verified} tests verified against source evidence.`)
+        if (existingQuality && (workflowModes[projectId] ?? 'quick') === 'review') {
+          const runtime = await api.startRuntimeValidation(projectId, understanding.run_id, 'http://127.0.0.1:8001')
+          sessionStorage.setItem(`testforge-runtime-run:${projectId}`, runtime.run_id)
+          addJobActivity(projectId, 'Runtime validation complete', `Runtime run ${runtime.run_id} completed with status ${runtime.status}.`)
+          updateJob(projectId, { stage: 'Stage 7 ready for review', progress: 100, status: 'complete', currentStage: 'stage_7', estimatedTime: 'Complete', completionPath: `/runtime-validation/${projectId}` })
+          record('Runtime validation completed', project.name)
+          return
+        }
+        let verification = existingVerification
+        if (!verification) {
+          const started = performance.now()
+          verification = await api.verify(projectId, understanding.run_id, generation.generated_test_cases)
+          const durationMs = Math.round(performance.now() - started)
+          setProjectArtifacts(projectId, { securityScan, dependency, understanding, generation, verification })
+          addJobActivity(projectId, 'Evidence checked', `${verification.summary.verified} tests verified against source evidence.`)
+          if ((workflowModes[projectId] ?? 'quick') === 'review') {
+            updateJob(projectId, {
+              stage: 'Stage 5 waiting for approval',
+              progress: 80,
+              status: 'paused',
+              currentStage: 'stage_5',
+              estimatedTime: 'Waiting for approval',
+              logs: [
+                'Stage 5 semantic verification completed',
+                `Verification duration: ${durationMs} ms`,
+                `Number of tests verified: ${verification.results.length}`,
+                'Waiting for approval before Stage 6',
+              ],
+            })
+            return
+          }
+        }
 
         updateJob(projectId, { stage: 'Improving weak coverage automatically', progress: 84, estimatedTime: 'Under a minute', iteration: 1 })
         let quality = await api.optimize(projectId, understanding.run_id, generation.generated_test_cases, verification)
@@ -515,8 +646,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           quality,
         })
         addJobActivity(projectId, 'Workspace ready', `Final quality score: ${quality.final_score}%.`)
-        updateJob(projectId, { stage: 'Analysis complete', progress: 100, status: 'complete', estimatedTime: 'Complete' })
-        record('Analysis completed', `${project.name} reached a quality score of ${quality.final_score}%`)
+        if ((workflowModes[projectId] ?? 'quick') === 'quick') {
+          updateJob(projectId, { stage: 'Running Runtime Validation', progress: 96, estimatedTime: 'About 1–2 min' })
+          const runtime = await api.startRuntimeValidation(projectId, understanding.run_id, 'http://127.0.0.1:8001')
+          sessionStorage.setItem(`testforge-runtime-run:${projectId}`, runtime.run_id)
+          addJobActivity(projectId, 'Runtime validation complete', `Runtime run ${runtime.run_id} completed with status ${runtime.status}.`)
+          updateJob(projectId, { stage: 'Runtime Validation ready for review', progress: 100, status: 'complete', estimatedTime: 'Complete', completionPath: `/runtime-validation/${projectId}` })
+          record('Runtime validation completed', project.name)
+        } else {
+          updateJob(projectId, {
+            stage: 'Stage 6 waiting for approval',
+            progress: 92,
+            status: 'paused',
+            currentStage: 'stage_6',
+            estimatedTime: 'Waiting for approval',
+            logs: ['Stage 6 quality optimization completed', `Final quality score: ${quality.final_score}%`, 'Waiting for approval before Stage 7'],
+          })
+          record('Stage 6 completed', `${project.name} reached a quality score of ${quality.final_score}%`)
+        }
       } catch (reason) {
         const message = reason instanceof Error ? reason.message : 'Analysis could not be completed'
         addJobActivity(projectId, 'Analysis paused', message, 'failed')
@@ -655,7 +802,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     let cancelled = false
     setArtifactsLoading(true)
     let timer: number | undefined
-    const poll = () => api.pipelineState(projectId).then((state) => {
+    const poll = () => Promise.all([
+      api.pipelineState(projectId),
+      api.workflowState(projectId),
+    ]).then(([state, workflow]) => {
       if (cancelled) return
       setProjectArtifacts(projectId, {
         securityScan: state.security_scan ?? undefined,
@@ -669,7 +819,27 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Reconstruct job state from backend data if it is missing or completed/failed
       const project = projects.find((p) => p.id === projectId)
       if (project) {
-        const reconstructed = reconstructJobFromState(projectId, project.name, state)
+        if (
+          ((workflow.current_stage === 'stage_4' && !state.verification) || !state.generation)
+          && (
+            workflow.status === 'failed'
+            || workflow.status === 'waiting_for_approval'
+            || workflow.status === 'running'
+          )
+        ) {
+          setProjectArtifacts(projectId, {
+            securityScan: workflow.security_scan ?? undefined,
+            dependency: workflow.dependency ?? undefined,
+            understanding: workflow.pipeline ?? undefined,
+            generation: workflow.generation ?? state.generation ?? undefined,
+          })
+          setJobs((current) => ({
+            ...current,
+            [projectId]: approvalJob(workflow),
+          }))
+          return
+        }
+        const reconstructed = reconstructJobFromState(projectId, project.name, state, workflowModes[projectId] ?? 'quick')
         if (reconstructed) {
           setJobs((current) => {
             if (
@@ -698,15 +868,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }).finally(() => { if (!cancelled) setArtifactsLoading(false) })
     void poll()
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer) }
-  }, [activeProjectId, projects])
+  }, [activeProjectId, projects, workflowModes])
 
   const value = useMemo(() => ({
     projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading, refreshProjectArtifacts,
     activities, record, uploadMode, openUpload: setUploadMode,
     closeUpload: () => setUploadMode(null), jobs, startSecurityScan, retrySecurityScan, startPipeline, resumePipeline,
     developerMode: (projectId: string) => Boolean(developerModes[projectId]),
-    setDeveloperMode, continuePipeline,
-  }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs, resumePipeline, developerModes])
+    setDeveloperMode, continuePipeline, beginApprovalWorkflow, approveNextStage,
+    workflowMode: (projectId: string) => workflowModes[projectId] ?? 'quick',
+  }), [projects, activeProjectId, artifacts, artifactsLoading, activities, uploadMode, jobs, resumePipeline, developerModes, workflowModes])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }
 

@@ -1,5 +1,6 @@
 import re
 import uuid
+import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -37,6 +38,7 @@ class GitHubCloneService:
         name: str,
         description: str | None = None,
     ) -> Project:
+        started_at = time.perf_counter()
         repository_url = self._validate_and_normalize_url(github_url)
         project_id = uuid.uuid4()
         project_directory = self._storage_service.create_project_directory(project_id)
@@ -44,6 +46,15 @@ class GitHubCloneService:
         try:
             repository_directory = project_directory / "source"
             self._clone_default_branch(repository_url, repository_directory)
+
+            from app.services.ingestion.ingestion_metadata import collect_ingestion_metadata
+            collect_ingestion_metadata(
+                project_id=project_id,
+                project_directory=project_directory,
+                source_directory=repository_directory,
+                source_type="GITHUB",
+                started_at=started_at,
+            )
 
             project = Project(
                 id=project_id,

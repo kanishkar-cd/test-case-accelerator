@@ -12,6 +12,8 @@ from app.services.runtime.pytest_runner import PytestRunner
 from app.services.runtime.report_generator import ReportGenerator
 from app.services.runtime.result_collector import ResultCollector
 from app.services.runtime.runtime_validation_service import RuntimeValidationService
+from app.services.runtime.openapi_metadata_service import OpenAPIMetadataService
+from app.services.runtime.sut_backend_manager import SUTBackendManager
 from app.services.runtime.test_file_builder import TestFileBuilder
 
 
@@ -44,9 +46,11 @@ def get_runtime_validation_service(
     storage_service: StorageServiceDependency,
     execution_manager: ExecutionManagerDependency,
 ) -> RuntimeValidationService:
+    openapi = OpenAPIMetadataService()
     return RuntimeValidationService(
         project_repository, code_repository, runtime_repository,
-        storage_service, execution_manager,
+        storage_service, execution_manager, openapi,
+        SUTBackendManager(openapi),
     )
 
 
