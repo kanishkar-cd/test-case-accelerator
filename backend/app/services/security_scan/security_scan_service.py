@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import platform
+import shutil
 import subprocess
+import sys
 import time
 import uuid
 from collections import Counter
@@ -78,6 +82,98 @@ class SemgrepRunner:
         self.metrics_enabled = metrics_enabled
         self.timeout_seconds = timeout_seconds
 
+    def resolve_executable(self) -> Path:
+        configured = os.path.expandvars(self.executable.strip())
+        path_value = os.environ.get("PATH", "")
+        checked: list[str] = []
+        if not configured:
+            raise self._missing_executable_error(checked, path_value)
+
+        configured_path = Path(configured).expanduser()
+        is_path = (
+            configured_path.is_absolute()
+            or configured_path.parent != Path(".")
+            or any(separator in configured for separator in ("/", "\\"))
+        )
+        if is_path:
+            checked.append(str(configured_path))
+            if configured_path.is_file():
+                return configured_path.resolve()
+            raise self._missing_executable_error(checked, path_value)
+
+        executable_names = list(
+            dict.fromkeys(
+                [configured, "semgrep.exe", "semgrep"]
+                if platform.system() == "Windows"
+                else [configured, "semgrep"]
+            )
+        )
+        for name in executable_names:
+            checked.append(f"PATH lookup: {name}")
+            resolved = shutil.which(name)
+            if resolved:
+                return Path(resolved).resolve()
+
+        environment_directories = list(
+            dict.fromkeys(
+                [
+                    Path(sys.executable).resolve().parent,
+                    Path(sys.prefix).resolve() / ("Scripts" if platform.system() == "Windows" else "bin"),
+                ]
+            )
+        )
+        for directory in environment_directories:
+            for name in executable_names:
+                candidate = directory / name
+                checked.append(str(candidate))
+                if candidate.is_file():
+                    return candidate.resolve()
+
+        raise self._missing_executable_error(checked, path_value)
+
+    def _missing_executable_error(
+        self, checked: list[str], path_value: str
+    ) -> SecurityScanError:
+        checked_text = "\n".join(f"- {candidate}" for candidate in checked) or "- none"
+        return SecurityScanError(
+            "Semgrep executable not found.\n\n"
+            f"Checked:\n{checked_text}\n\n"
+            f"PATH:\n{path_value or '<empty>'}\n\n"
+            f"Configured executable:\n{self.executable or '<empty>'}\n\n"
+            "Install Semgrep in the backend virtual environment or set "
+            "SEMGREP_EXECUTABLE to the absolute executable path."
+        )
+
+    def _version(self, executable: Path, working_directory: Path) -> str:
+        try:
+            completed = subprocess.run(
+                [str(executable), "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(self.timeout_seconds, 30),
+                check=False,
+                cwd=working_directory,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logger.warning(
+                "Semgrep version check failed executable=%s error=%s",
+                executable,
+                error,
+            )
+            return f"unavailable ({error})"
+        output = (completed.stdout or completed.stderr or "").strip()
+        if completed.returncode != 0:
+            logger.warning(
+                "Semgrep version check failed executable=%s exit_code=%s output=%s",
+                executable,
+                completed.returncode,
+                output or "no output",
+            )
+            return f"unavailable (exit code {completed.returncode})"
+        return output.splitlines()[0] if output else "unknown"
+
     def scan(self, source_directory: Path) -> dict:
         ruleset = self._resolve_ruleset()
         source_directory = source_directory.resolve()
@@ -85,8 +181,10 @@ class SemgrepRunner:
             raise SecurityScanError(
                 f"Project source directory does not exist: {source_directory}"
             )
+        executable = self.resolve_executable()
+        version = self._version(executable, source_directory)
         command = [
-            self.executable,
+            str(executable),
             "scan",
             "--json",
             "--verbose",
@@ -105,6 +203,15 @@ class SemgrepRunner:
             ruleset,
             str(source_directory),
         ]
+        logger.info(
+            "Semgrep diagnostics resolved_executable=%s path=%s working_directory=%s "
+            "version=%s command=%s",
+            executable,
+            os.environ.get("PATH", ""),
+            source_directory,
+            version,
+            subprocess.list2cmdline(command),
+        )
         try:
             completed = subprocess.run(
                 command,
@@ -114,6 +221,7 @@ class SemgrepRunner:
                 errors="replace",
                 timeout=self.timeout_seconds,
                 check=False,
+                cwd=source_directory,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise SecurityScanError(f"Semgrep execution failed: {error}") from error

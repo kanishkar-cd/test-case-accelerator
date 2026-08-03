@@ -88,6 +88,7 @@ export interface PipelineState {
   generation: TestGeneration | null
   verification: VerificationResult | null
   quality: QualityLoop | null
+  runtime_preparation?: Record<string, unknown> | null
   failed_stage?: string | null
   failure_reason?: string | null
   retry_count?: number

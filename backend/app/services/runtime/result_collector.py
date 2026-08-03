@@ -19,7 +19,10 @@ class ResultCollector:
         if run.junit_path.is_file():
             root = ET.parse(run.junit_path).getroot()
             for node in root.iter("testcase"):
-                specification = by_name.get(node.attrib.get("name", ""))
+                pytest_name = node.attrib.get("name", "")
+                specification = by_name.get(pytest_name) or by_name.get(
+                    pytest_name.split("[", 1)[0]
+                )
                 if specification is None:
                     continue
                 failure = node.find("failure")

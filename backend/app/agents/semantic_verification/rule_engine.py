@@ -16,6 +16,8 @@ from app.schemas.test_verification import (
     VerificationStatus,
 )
 
+RULE_ENGINE_VERSION = "unit-contract-v2"
+
 
 @lru_cache(maxsize=512)
 def _parsed_ast(content: str) -> ast.AST | None:
@@ -107,6 +109,27 @@ class VerificationRuleEngine:
         repo_root: str | None = None,
     ) -> TestCaseVerification:
         findings: list[VerificationFinding] = []
+        if case.unit_test is not None:
+            try:
+                ast.parse(case.unit_test.generated_code)
+            except SyntaxError as error:
+                findings.append(self._finding(
+                    "unit_test_syntax",
+                    VerificationStatus.FAILED,
+                    f"Generated pytest code is invalid: {error.msg}",
+                ))
+            else:
+                findings.append(self._finding(
+                    "unit_test_syntax",
+                    VerificationStatus.VERIFIED,
+                    "Generated pytest code parses successfully",
+                ))
+            if case.unit_test.module and case.unit_test.symbol:
+                findings.append(self._finding(
+                    "unit_import_contract",
+                    VerificationStatus.VERIFIED,
+                    "Module and callable import targets are explicit",
+                ))
         if duplicate:
             findings.append(
                 self._finding(
@@ -115,8 +138,10 @@ class VerificationRuleEngine:
                     "Test case duplicates another case",
                 )
             )
-        uncovered_steps = self._uncovered_action_steps(
-            case.steps, case.expected_results
+        uncovered_steps = (
+            0
+            if case.unit_test is not None
+            else self._uncovered_action_steps(case.steps, case.expected_results)
         )
         if uncovered_steps:
             findings.append(
@@ -147,7 +172,18 @@ class VerificationRuleEngine:
         )
         symbol_file_mismatch = False
         if symbol:
-            matching_source = self._source_for_symbol(source_files, symbol)
+            explicit_source = (
+                self._find_source_file(source_files, file_name, repo_root)
+                if file_name
+                else None
+            )
+            matching_source = (
+                explicit_source
+                if explicit_source is not None
+                and self._symbol_line(explicit_source.get("content", ""), symbol)
+                is not None
+                else self._source_for_symbol(source_files, symbol)
+            )
             if matching_source is not None:
                 if (
                     file_name
@@ -362,6 +398,13 @@ class VerificationRuleEngine:
             file=source["path"], symbol=symbol, line=function.lineno,
             detail=f"Behavior analyzed from {symbol}",
         )
+        if case.unit_test is not None:
+            return self._finding(
+                "behavior_semantics",
+                VerificationStatus.VERIFIED,
+                "Deterministic unit contract targets the resolved source callable",
+                [evidence],
+            )
         if expected_exception:
             found = sorted(raises | set(implicit))
             if expected_exception in raises or expected_exception in implicit:

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import os
+import json
+import logging
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -16,19 +20,35 @@ class PytestRunResult:
     duration_ms: float
     junit_path: Path
     timed_out: bool = False
+    coverage_percent: float | None = None
 
 
 class PytestRunner:
-    def run(self, test_file: Path, *, timeout_seconds: int) -> PytestRunResult:
+    def run(
+        self, test_file: Path, *, timeout_seconds: int,
+        python_path: Path | None = None,
+    ) -> PytestRunResult:
         junit_path = test_file.parent / "runtime-results.xml"
         command = [
-            sys.executable, "-m", "pytest", str(test_file.name), "-q",
+            sys.executable, "-m", "pytest", str(test_file.name), "-q", "-s",
             f"--junitxml={junit_path}",
+            "--cov", "--cov-report=json:coverage.json",
         ]
         environment = {
             key: value for key, value in os.environ.items()
-            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PYTHONPATH"}
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
         }
+        if python_path is not None:
+            runtime_root = str(python_path.resolve())
+            environment["PYTHONPATH"] = runtime_root
+            environment["TESTFORGE_RUNTIME_SOURCE_ROOT"] = runtime_root
+            environment["PYTHONNOUSERSITE"] = "1"
+        logger.info(
+            "Runtime pytest launch cwd=%s pythonpath=%s command=%s",
+            test_file.parent.resolve(),
+            environment.get("PYTHONPATH", ""),
+            subprocess.list2cmdline(command),
+        )
         started = time.perf_counter()
         try:
             completed = subprocess.run(
@@ -40,12 +60,16 @@ class PytestRunner:
                 timeout=timeout_seconds,
                 check=False,
             )
+            for line in (completed.stdout or "").splitlines():
+                if line.startswith("TESTFORGE_IMPORT_DIAGNOSTIC"):
+                    logger.info("%s", line)
             return PytestRunResult(
                 completed.returncode,
                 completed.stdout[-100_000:],
                 completed.stderr[-100_000:],
                 (time.perf_counter() - started) * 1000,
                 junit_path,
+                coverage_percent=self._coverage(test_file.parent / "coverage.json"),
             )
         except subprocess.TimeoutExpired as error:
             return PytestRunResult(
@@ -56,3 +80,11 @@ class PytestRunner:
                 junit_path,
                 timed_out=True,
             )
+
+    @staticmethod
+    def _coverage(path: Path) -> float | None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return float(payload["totals"]["percent_covered"])
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None

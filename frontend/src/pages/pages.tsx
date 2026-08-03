@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
-import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clipboard, Clock3, Code2, Download, Eye, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
+import { ArrowRight, BarChart3, Bot, BrainCircuit, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clipboard, Clock3, Code2, Download, Eye, FileArchive, FolderGit2, FolderKanban, Gauge, GitBranch, History as HistoryIcon, Layers3, Lightbulb, RefreshCw, Search, ShieldCheck, Sparkles, Target, TestTube2, Trash2, TrendingUp, Upload, X } from 'lucide-react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { api, securityScanErrorMessage } from '../api/client'
 import type { TestCase } from '../api/types'
@@ -55,6 +55,46 @@ function ActiveProjectGate({ children }: { children: ReactNode }) {
   const state = useAppState()
   const navigate = useNavigate()
   return state.activeProjectId ? <>{children}</> : <Empty title="Choose a project" detail="Select a project to view its saved results." action={<Button onClick={() => navigate('/projects')}>View projects</Button>} />
+}
+
+function RegenerateStage4Action({ projectId }: { projectId: string }) {
+  const state = useAppState()
+  const [confirming, setConfirming] = useState(false)
+  const [regenerating, setRegenerating] = useState(false)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState(false)
+
+  const regenerate = async () => {
+    setRegenerating(true)
+    setError('')
+    try {
+      await api.regenerateFromStage4(projectId)
+      await Promise.all([state.refreshProjects(), state.refreshProjectArtifacts(projectId)])
+      setConfirming(false)
+      setSuccess(true)
+      window.setTimeout(() => setSuccess(false), 4000)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Pipeline regeneration failed.')
+    } finally {
+      setRegenerating(false)
+    }
+  }
+
+  return <>
+    <Button variant="secondary" onClick={() => { setError(''); setConfirming(true) }} disabled={regenerating}>
+      <RefreshCw className={regenerating ? 'spin' : ''} size={16} /> {regenerating ? 'Regenerating pipeline...' : 'Regenerate from Stage 4'}
+    </Button>
+    {confirming && <div className="dialog-backdrop" role="presentation"><div className="confirm-dialog regeneration-dialog" role="alertdialog" aria-modal="true" aria-labelledby="regenerate-title">
+      <button className="dialog-close" aria-label="Close" onClick={() => setConfirming(false)} disabled={regenerating}><X size={18} /></button>
+      <span className="dialog-regenerate"><RefreshCw size={21} /></span>
+      <h2 id="regenerate-title">Regenerate from Stage 4</h2>
+      <p>This will preserve Code Understanding and regenerate:</p>
+      <ul><li>Test Generation</li><li>Test Verification</li><li>Quality Evaluation</li><li>Quality Optimization</li><li>Runtime Execution Plan</li></ul>
+      {error && <ErrorNotice message={error} />}
+      <div className="dialog-actions"><Button variant="secondary" onClick={() => setConfirming(false)} disabled={regenerating}>Cancel</Button><Button onClick={() => void regenerate()} disabled={regenerating}>{regenerating ? <><RefreshCw className="spin" size={16} /> Regenerating pipeline...</> : 'Regenerate from Stage 4'}</Button></div>
+    </div></div>}
+    {success && <div className="toast toast-success" role="status"><CheckCircle2 size={18} /> Pipeline regenerated successfully from Stage 4.</div>}
+  </>
 }
 
 export function Dashboard() {
@@ -312,7 +352,7 @@ export function ReportsPage() {
     ['Verification results', 'verification', verification],
     ['Coverage and quality', 'quality-report', quality],
   ] as const
-  return <div className="page"><PageHeader title="Reports" subtitle={project ? `Quality and verification results for ${project.name}.` : 'Final coverage, quality, and export options.'} action={quality && state.activeProjectId ? <Button onClick={() => navigate(`/runtime-validation/${state.activeProjectId}`)}><ShieldCheck size={16} /> Runtime Validation</Button> : undefined} />
+  return <div className="page"><PageHeader title="Reports" subtitle={project ? `Quality and verification results for ${project.name}.` : 'Final coverage, quality, and export options.'} action={quality && state.activeProjectId ? <div className="header-actions"><RegenerateStage4Action projectId={state.activeProjectId} /><Button onClick={() => navigate(`/runtime-validation/${state.activeProjectId}`)}><ShieldCheck size={16} /> Runtime Validation</Button></div> : undefined} />
     <ActiveProjectGate>{state.artifactsLoading ? <ResultSkeleton /> : quality && verification && generation ? <>
       <section className="ai-summary"><div className="ai-summary-head"><span><BrainCircuit size={21} /></span><div><small>AI project brief</small><h2>{understanding?.project_summary || 'Project analysis complete'}</h2></div><Badge tone="success">Analysis complete</Badge></div><p>{understanding?.architecture || 'The project was analyzed and converted into an optimized, verified test suite.'}</p><div className="summary-insights"><span><Layers3 size={16} /><strong>{understanding?.components?.length ?? 0}</strong> modules analyzed</span><span><TestTube2 size={16} /><strong>{generation.total_after_deduplication}</strong> tests generated</span><span><Gauge size={16} /><strong>{quality.final_score}%</strong> quality</span><span><CircleAlert size={16} /><strong>{riskCount}</strong> risks to review</span></div></section>
       <div className="report-dashboard"><article className="score-card"><div className="score-ring" style={{ '--score': `${quality.final_score * 3.6}deg` } as CSSProperties}><div><strong>{quality.final_score}</strong><span>Quality</span></div></div><div><Badge tone={quality.quality_evaluation.threshold_met ? 'success' : 'warning'}>{quality.quality_evaluation.threshold_met ? 'Target met' : 'Review suggested'}</Badge><h3>Overall test quality</h3><p>Improved by {quality.improvement_metrics.score_delta.toFixed(1)} points across {quality.iterations} iteration{quality.iterations === 1 ? '' : 's'}.</p></div></article>

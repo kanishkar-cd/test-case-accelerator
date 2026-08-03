@@ -84,6 +84,110 @@ def test_semgrep_runner_rejects_non_json_output(monkeypatch) -> None:
     parse.assert_not_called()
 
 
+def test_semgrep_runner_resolves_configured_executable(tmp_path) -> None:
+    executable = tmp_path / "custom-semgrep"
+    executable.write_text("binary", encoding="utf-8")
+
+    assert SemgrepRunner(executable=str(executable)).resolve_executable() == executable.resolve()
+
+
+def test_semgrep_runner_resolves_executable_from_path(monkeypatch, tmp_path) -> None:
+    executable = tmp_path / "semgrep"
+    executable.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.shutil.which",
+        lambda name: str(executable) if name == "semgrep" else None,
+    )
+
+    assert SemgrepRunner().resolve_executable() == executable.resolve()
+
+
+def test_semgrep_runner_resolves_windows_virtual_environment_executable(
+    monkeypatch, tmp_path
+) -> None:
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    python = scripts / "python.exe"
+    python.write_text("binary", encoding="utf-8")
+    executable = scripts / "semgrep.exe"
+    executable.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.platform.system",
+        lambda: "Windows",
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.shutil.which",
+        lambda _name: None,
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.executable",
+        str(python),
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.prefix",
+        str(tmp_path),
+    )
+
+    assert SemgrepRunner().resolve_executable() == executable.resolve()
+
+
+@pytest.mark.parametrize("system_name", ["Linux", "Darwin"])
+def test_semgrep_runner_resolves_posix_virtual_environment_executable(
+    monkeypatch, tmp_path, system_name
+) -> None:
+    bin_directory = tmp_path / "bin"
+    bin_directory.mkdir()
+    python = bin_directory / "python"
+    python.write_text("binary", encoding="utf-8")
+    executable = bin_directory / "semgrep"
+    executable.write_text("binary", encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.platform.system",
+        lambda: system_name,
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.shutil.which",
+        lambda _name: None,
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.executable",
+        str(python),
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.prefix",
+        str(tmp_path),
+    )
+
+    assert SemgrepRunner().resolve_executable() == executable.resolve()
+
+
+def test_semgrep_runner_missing_executable_has_actionable_diagnostics(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("PATH", "example-path")
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.shutil.which",
+        lambda _name: None,
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.executable",
+        str(tmp_path / "python"),
+    )
+    monkeypatch.setattr(
+        "app.services.security_scan.security_scan_service.sys.prefix",
+        str(tmp_path),
+    )
+
+    with pytest.raises(SecurityScanError) as captured:
+        SemgrepRunner(executable="missing-semgrep").resolve_executable()
+
+    message = str(captured.value)
+    assert "Semgrep executable not found" in message
+    assert "Checked:" in message
+    assert "PATH:\nexample-path" in message
+    assert "Configured executable:\nmissing-semgrep" in message
+
+
 def test_auto_config_with_metrics_disabled_fails_before_subprocess(
     monkeypatch,
 ) -> None:

@@ -55,7 +55,13 @@ class WorkflowService:
             code_understanding_run=code_understanding_run,
         )
 
-    def resume(self, project: Project) -> WorkflowResult:
+    def resume(
+        self,
+        project: Project,
+        *,
+        start_stage: str | None = None,
+        force: bool = False,
+    ) -> WorkflowResult:
         import logging
         logger = logging.getLogger(__name__)
         logger.info("Pipeline resumed.")
@@ -92,9 +98,24 @@ class WorkflowService:
         if security_scan_run is None:
             raise WorkflowError("Project was not available for security scanning")
 
-        code_understanding_run = self._code_understanding_service.run(
-            project.id, dependency_run.id
-        )
+        if force:
+            if start_stage != "test_generation":
+                raise WorkflowError(
+                    "Forced resume currently requires start_stage=test_generation"
+                )
+            code_understanding_run = (
+                self._code_understanding_service.force_rerun(
+                    project.id,
+                    dependency_run.id,
+                    start_stage=start_stage,
+                )
+            )
+        elif start_stage is not None:
+            raise WorkflowError("start_stage requires force=true")
+        else:
+            code_understanding_run = self._code_understanding_service.run(
+                project.id, dependency_run.id
+            )
         return WorkflowResult(
             project=project,
             security_scan_run=security_scan_run,

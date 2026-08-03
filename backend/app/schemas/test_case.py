@@ -1,10 +1,31 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .enums import Category, Priority, Severity
+
+
+class UnitTestSpecification(BaseModel):
+    """Executable, source-grounded contract produced by Stage 4.
+
+    The legacy descriptive fields remain on ``TestCase`` for API compatibility;
+    this contract is authoritative for verification and runtime execution.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    module: str
+    symbol: str
+    file: str
+    is_async: bool = False
+    parameters: list[str] = Field(default_factory=list)
+    fixture_names: list[str] = Field(default_factory=list)
+    patches: list[str] = Field(default_factory=list)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    expected_exception: str | None = None
+    generated_code: str
 
 
 class TestCase(BaseModel):
@@ -27,6 +48,11 @@ class TestCase(BaseModel):
     requirement_ids: List[str] = Field(default_factory=list, description="Related requirement identifiers")
     business_rule_ids: List[str] = Field(default_factory=list, description="Related business rule identifiers")
     traceability: Optional[dict] = Field(default=None, description="Optional traceability metadata")
+    unit_test: UnitTestSpecification | None = Field(
+        default=None,
+        description="Executable pytest contract for deterministic unit validation",
+        exclude_if=lambda value: value is None,
+    )
 
     model_config = ConfigDict(extra="forbid")
 

@@ -19,7 +19,7 @@ from app.dependencies.project import (
 )
 from app.dependencies.workflow import WorkflowServiceDependency
 from app.schemas.project import GitHubProjectCreateRequest, ProjectResponse
-from app.schemas.workflow import WorkflowResponse
+from app.schemas.workflow import WorkflowResponse, WorkflowResumeRequest
 from app.services.dependency.dependency_service import NoSupportedSourceFilesError
 from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingError,
@@ -85,13 +85,20 @@ def resume_workflow(
     project_id: uuid.UUID,
     project_repository: ProjectRepositoryDependency,
     workflow_service: WorkflowServiceDependency,
+    request: WorkflowResumeRequest | None = None,
 ) -> WorkflowResponse:
     project = project_repository.get_by_id(project_id)
     if project is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
     
     try:
-        return _response(workflow_service.resume(project))
+        if request is None:
+            return _response(workflow_service.resume(project))
+        return _response(workflow_service.resume(
+            project,
+            start_stage=request.start_stage,
+            force=request.force,
+        ))
     except (zipfile.BadZipFile, ValueError, NoSupportedSourceFilesError) as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(error)) from error
     except (GitHubCloneError, OpenAIError, StructuredOutputClientError) as error:

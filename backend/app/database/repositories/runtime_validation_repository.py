@@ -31,6 +31,7 @@ class RuntimeValidationRepository:
             project_id=project_id,
             source_stage_run_id=source_stage_run_id,
             base_url=base_url,
+            execution_mode="unit_pytest",
         )
         self._session.add(run)
         self._commit(run)

@@ -142,6 +142,7 @@ class FunctionDescription(BaseModel):
     calls: list[str] = Field(default_factory=list)
     exceptions: list[str] = Field(default_factory=list)
     sqlalchemy_model_usage: list[str] = Field(default_factory=list)
+    side_effects: list[str] = Field(default_factory=list)
     security_findings: list[SecurityFindingDescription] = Field(
         default_factory=list
     )
@@ -161,6 +162,7 @@ class ClassDescription(BaseModel):
     decorators: list[str] = Field(default_factory=list)
     methods: list[str] = Field(default_factory=list)
     sqlalchemy_model_usage: list[str] = Field(default_factory=list)
+    constructor_dependencies: list[str] = Field(default_factory=list)
     security_findings: list[SecurityFindingDescription] = Field(
         default_factory=list
     )
@@ -326,6 +328,8 @@ class TestTargetDescription(BaseModel):
     file: str
     behavior: str
     dependencies: list[str] = Field(default_factory=list)
+    side_effects: list[str] = Field(default_factory=list)
+    exceptions: list[str] = Field(default_factory=list)
     edge_cases: list[str] = Field(default_factory=list)
     branches: list[str] = Field(
         default_factory=list,
@@ -350,6 +354,21 @@ class AnalyzedFileDescription(BaseModel):
     path: str
     purpose: str
     key_symbols: list[str] = Field(default_factory=list)
+
+
+class RepositoryBehaviorContext(BaseModel):
+    """Framework-neutral Stage 3 contract consumed by unit-test stages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    modules: list[ModuleDescription] = Field(default_factory=list)
+    functions: list[FunctionDescription] = Field(default_factory=list)
+    classes: list[ClassDescription] = Field(default_factory=list)
+    call_graph: list[CallGraphEdge] = Field(default_factory=list)
+    dependency_graph: list[dict[str, str]] = Field(default_factory=list)
+    side_effects: dict[str, list[str]] = Field(default_factory=dict)
+    exceptions: dict[str, list[str]] = Field(default_factory=dict)
+    business_rules: list[BusinessRuleDescription] = Field(default_factory=list)
 
 
 class CodeUnderstandingResult(BaseModel):
@@ -384,6 +403,11 @@ class CodeUnderstandingResult(BaseModel):
     test_targets: list[TestTargetDescription] = Field(default_factory=list)
     ambiguities: list[AmbiguityDescription] = Field(default_factory=list)
     analyzed_files: list[AnalyzedFileDescription] = Field(default_factory=list)
+    repository_behavior: RepositoryBehaviorContext | None = None
+    artifact_versions: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict,
+        description="Immutable snapshots of regenerated downstream artifacts",
+    )
 
     def assert_no_ellipsis(self) -> None:
         """Fail with an actionable path before JSON serialization."""
@@ -788,6 +812,22 @@ class CodeUnderstandingAgent:
                     file=source.path,
                     behavior=ast.get_docstring(node) or f"Execute {node.name}",
                     dependencies=calls,
+                    side_effects=sorted({
+                        item.func.attr
+                        for item in collector.nodes
+                        if isinstance(item, ast.Call)
+                        and isinstance(item.func, ast.Attribute)
+                        and item.func.attr in {
+                            "add", "delete", "commit", "rollback", "write",
+                            "unlink", "send", "publish",
+                        }
+                    }),
+                    exceptions=sorted({
+                        cls._call_name(item.exc.func if isinstance(item.exc, ast.Call) else item.exc)
+                        for item in collector.nodes
+                        if isinstance(item, ast.Raise) and item.exc is not None
+                        and cls._call_name(item.exc.func if isinstance(item.exc, ast.Call) else item.exc)
+                    }),
                 ))
         return targets
 

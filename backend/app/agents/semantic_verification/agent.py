@@ -11,7 +11,10 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
-from app.agents.semantic_verification.rule_engine import VerificationRuleEngine
+from app.agents.semantic_verification.rule_engine import (
+    RULE_ENGINE_VERSION,
+    VerificationRuleEngine,
+)
 from app.schemas.test_case import TestCase
 from app.schemas.test_verification import (
     LLMVerificationBatch,
@@ -95,6 +98,7 @@ class TestVerificationAgent:
             "max_retry_delay": self._max_retry_delay,
             "rule_confidence_threshold": self._rule_confidence_threshold,
             "rule_engine": type(self._rule_engine).__qualname__,
+            "rule_engine_version": RULE_ENGINE_VERSION,
         }
 
     def verify(

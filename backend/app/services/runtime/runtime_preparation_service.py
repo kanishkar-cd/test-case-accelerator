@@ -56,6 +56,16 @@ class RuntimePreparationService:
         pydantic_schemas: list[dict[str, Any]],
     ) -> RuntimeExecutionTarget:
         trace = deepcopy(case.traceability or {})
+        if case.unit_test is not None:
+            return RuntimeExecutionTarget(
+                test_case_id=case.id,
+                classification=RuntimeTestClassification.UNIT,
+                executable=True,
+                traceability=trace,
+                module=case.unit_test.module,
+                symbol=case.unit_test.symbol,
+                generated_code=case.unit_test.generated_code,
+            )
 
         references = [
             item for item in trace.get("api_routes", [])

@@ -128,3 +128,36 @@ def test_workflow_resume_runs_stage_two_if_not_completed() -> None:
     dependency_service.run.assert_called_once_with(project.id)
     pipeline_service.run.assert_called_once_with(project.id, new_dependency_run.id)
     assert result.dependency_run is new_dependency_run
+
+
+def test_workflow_force_reruns_completed_pipeline_from_stage_four() -> None:
+    project = Mock(id=uuid.uuid4())
+    dependency_run = Mock(id=uuid.uuid4(), status="completed")
+    pipeline_run = Mock(id=uuid.uuid4(), status="completed")
+    dependency_service = Mock()
+    pipeline_service = Mock()
+    pipeline_service.get_latest_pipeline_state.return_value = {
+        "dependency_run": dependency_run,
+        "understanding_run": pipeline_run,
+    }
+    pipeline_service.force_rerun.return_value = pipeline_run
+    security_run = Mock(status="completed")
+    security_service = Mock()
+    security_service.get_latest_run.return_value = security_run
+    workflow = WorkflowService(
+        dependency_service, security_service, pipeline_service
+    )
+
+    result = workflow.resume(
+        project, start_stage="test_generation", force=True
+    )
+
+    dependency_service.run.assert_not_called()
+    security_service.run.assert_not_called()
+    pipeline_service.run.assert_not_called()
+    pipeline_service.force_rerun.assert_called_once_with(
+        project.id,
+        dependency_run.id,
+        start_stage="test_generation",
+    )
+    assert result.code_understanding_run is pipeline_run

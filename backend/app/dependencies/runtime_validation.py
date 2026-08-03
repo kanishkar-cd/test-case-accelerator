@@ -8,7 +8,6 @@ from app.database.session import get_db_session
 from app.dependencies.code_understanding import CodeUnderstandingRepositoryDependency
 from app.dependencies.project import ProjectRepositoryDependency, StorageServiceDependency
 from app.services.runtime.execution_manager import ExecutionManager
-from app.services.runtime.openapi_metadata_service import OpenAPIMetadataService
 from app.services.runtime.pytest_runner import PytestRunner
 from app.services.runtime.report_generator import ReportGenerator
 from app.services.runtime.result_collector import ResultCollector
@@ -47,7 +46,7 @@ def get_runtime_validation_service(
 ) -> RuntimeValidationService:
     return RuntimeValidationService(
         project_repository, code_repository, runtime_repository,
-        storage_service, execution_manager, OpenAPIMetadataService(),
+        storage_service, execution_manager,
     )
 
 

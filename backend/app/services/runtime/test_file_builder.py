@@ -1,121 +1,226 @@
+"""Compile persisted Stage 4 unit contracts into an isolated pytest module."""
+
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Template
-
 from app.schemas.runtime_preparation import RuntimeExecutionTarget
-from app.schemas.test_case import TestCase
+from app.schemas.test_case import TestCase, UnitTestSpecification
 
 
-TEST_MODULE_TEMPLATE = Template(r'''
+UNIT_TEST_PREAMBLE = '''
+import asyncio
+import importlib
+import importlib.util
+import inspect
 import json
+import os
+import pytest
+import re
+import sys
+from contextlib import ExitStack
+from datetime import date, datetime
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from typing import get_args, get_origin
+from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import patch
+from uuid import UUID
 
-RESULT_DIRECTORY = Path({{ result_directory }})
-CAPTURED_IDENTIFIERS = {}
+RESULT_DIRECTORY = Path({result_directory!r})
+PROJECT_ROOT = Path(
+    os.environ.get("TESTFORGE_RUNTIME_SOURCE_ROOT", Path.cwd())
+).resolve()
 
-def _find_identifier(value, parameter):
-    if isinstance(value, dict):
-        direct = value.get(parameter)
-        if isinstance(direct, (str, int)) and not isinstance(direct, bool):
-            return direct
-        resource = parameter[:-3] if parameter.endswith("_id") else parameter
-        nested_resource = value.get(resource)
-        if isinstance(nested_resource, dict):
-            nested_id = nested_resource.get("id")
-            if isinstance(nested_id, (str, int)) and not isinstance(nested_id, bool):
-                return nested_id
-        for nested in value.values():
-            found = _find_identifier(nested, parameter)
-            if found is not None:
-                return found
-        fallback = value.get("id")
-        if isinstance(fallback, (str, int)) and not isinstance(fallback, bool):
-            return fallback
-    elif isinstance(value, list):
-        for nested in value:
-            found = _find_identifier(nested, parameter)
-            if found is not None:
-                return found
-    return None
+def _inside_project(path):
+    try:
+        Path(path).resolve().relative_to(PROJECT_ROOT)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
 
-def _resolve_url(url_template, path_parameters, dependency_parameters):
-    url = url_template
-    for key, fallback in path_parameters.items():
-        value = fallback
-        if key in dependency_parameters:
-            if key not in CAPTURED_IDENTIFIERS:
-                raise AssertionError(
-                    f"Prerequisite response did not provide identifier {key!r}"
+def _prepare_import_environment(module_name):
+    retained = []
+    for entry in sys.path:
+        try:
+            resolved = Path(entry or os.getcwd()).resolve()
+        except (OSError, TypeError, ValueError):
+            continue
+        if resolved == PROJECT_ROOT:
+            continue
+        if (resolved / "app").is_dir() and not _inside_project(resolved / "app"):
+            continue
+        retained.append(entry)
+    sys.path[:] = [str(PROJECT_ROOT), *retained]
+    top_level = module_name.split(".", 1)[0]
+    for loaded_name, loaded_module in list(sys.modules.items()):
+        if loaded_name != top_level and not loaded_name.startswith(top_level + "."):
+            continue
+        loaded_file = getattr(loaded_module, "__file__", None)
+        if loaded_file and not _inside_project(loaded_file):
+            del sys.modules[loaded_name]
+    app_module = sys.modules.get("app")
+    print(
+        "TESTFORGE_IMPORT_DIAGNOSTIC "
+        + json.dumps({{
+            "phase": "before_import",
+            "cwd": os.getcwd(),
+            "pythonpath": os.environ.get("PYTHONPATH", ""),
+            "sys_path": list(sys.path),
+            "module": module_name,
+            "module_file": None,
+            "app_file": getattr(app_module, "__file__", None),
+        }}, default=str),
+        flush=True,
+    )
+
+def _import_unit_module(module_name, source_file):
+    _prepare_import_environment(module_name)
+    source_path = (PROJECT_ROOT / source_file).resolve()
+    if not _inside_project(source_path):
+        raise ImportError(f"Runtime target escapes uploaded project: {{source_file}}")
+    if not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*",
+        module_name,
+    ):
+        raise ImportError(f"Invalid sanitized runtime module path: {{module_name}}")
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError:
+        spec = importlib.util.spec_from_file_location(module_name, source_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load runtime target: {{source_file}}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    module_file = getattr(module, "__file__", None)
+    if not module_file or not _inside_project(module_file):
+        raise ImportError(
+            f"Runtime module resolved outside uploaded project: {{module_name}} -> {{module_file}}"
+        )
+    app_module = sys.modules.get("app")
+    app_file = getattr(app_module, "__file__", None)
+    if app_file and not _inside_project(app_file):
+        raise ImportError(f"Shadowed app package resolved outside uploaded project: {{app_file}}")
+    print(
+        "TESTFORGE_IMPORT_DIAGNOSTIC "
+        + json.dumps({{
+            "phase": "after_import",
+            "cwd": os.getcwd(),
+            "pythonpath": os.environ.get("PYTHONPATH", ""),
+            "sys_path": list(sys.path),
+            "module": module_name,
+            "module_file": module_file,
+            "app_file": app_file,
+        }}, default=str),
+        flush=True,
+    )
+    return module
+
+@pytest.fixture
+def dependency_mock():
+    return MagicMock(name="dependency")
+
+def _unit_value(annotation, name):
+    origin = get_origin(annotation)
+    arguments = [item for item in get_args(annotation) if item is not type(None)]
+    if origin is not None and arguments:
+        annotation = origin if origin in {{list, dict, set, tuple}} else arguments[0]
+    string_value = (
+        "00:" + "00" * 32
+        if any(token in name.casefold() for token in ("encoded", "hash", "digest"))
+        else "unit-value"
+    )
+    values = {{
+        str: string_value,
+        int: 1,
+        float: 1.0,
+        bool: True,
+        bytes: b"unit-value",
+        date: date.today(),
+        datetime: datetime.now(),
+        UUID: UUID(int=1),
+        list: [],
+        dict: {{}},
+        set: set(),
+        tuple: (),
+    }}
+    if getattr(annotation, "__name__", "") == "UploadFile":
+        upload = MagicMock(name=name)
+        upload.filename = "unit-file.txt"
+        upload.content_type = "text/plain"
+        upload.read = AsyncMock(return_value=b"")
+        return upload
+    return values.get(annotation, MagicMock(name=name))
+
+def _resolve_unit_target(module, symbol):
+    parts = symbol.split(".")
+    value = module
+    if len(parts) > 1:
+        owner = getattr(module, parts[0])
+        model_fields = getattr(owner, "model_fields", None)
+        legacy_fields = getattr(owner, "__fields__", None)
+        if callable(getattr(owner, "model_construct", None)) and isinstance(model_fields, dict):
+            instance = owner.model_construct(**{{
+                name: _unit_value(field.annotation, name)
+                for name, field in model_fields.items()
+            }})
+        elif callable(getattr(owner, "construct", None)) and isinstance(legacy_fields, dict):
+            instance = owner.construct(**{{
+                name: _unit_value(
+                    getattr(field, "outer_type_", None), name
                 )
-            value = CAPTURED_IDENTIFIERS[key]
-        url = url.replace("{" + str(key) + "}", str(value))
-    return url
+                for name, field in legacy_fields.items()
+            }})
+        else:
+            try:
+                instance = owner.__new__(owner)
+            except TypeError:
+                instance = MagicMock(spec=owner)
+        try:
+            for parameter in inspect.signature(owner.__init__).parameters.values():
+                if parameter.name not in {{"self", "cls"}}:
+                    setattr(instance, parameter.name, MagicMock(name=parameter.name))
+        except (TypeError, ValueError):
+            pass
+        value = instance
+        parts = parts[1:]
+    for part in parts:
+        value = getattr(value, part)
+    return value
 
-def _execute(
-    case_id, method, url_template, path_parameters, dependency_parameters,
-    capture_parameters, headers, payload, expected_status, expected_body,
-    expected_fields,
-):
-    url = _resolve_url(url_template, path_parameters, dependency_parameters)
-    body = None if payload is None else json.dumps(payload).encode("utf-8")
-    request_headers = {"Content-Type": "application/json", **headers}
-    request = Request(url, data=body, method=method, headers=request_headers)
-    started = __import__("time").perf_counter()
-    try:
-        response = urlopen(request, timeout=15)
-        status = response.status
-        raw = response.read().decode("utf-8", errors="replace")
-    except HTTPError as error:
-        status = error.code
-        raw = error.read().decode("utf-8", errors="replace")
-    except (URLError, OSError) as error:
-        raise AssertionError(f"Backend unavailable: {error}") from error
-    duration_ms = (__import__("time").perf_counter() - started) * 1000
-    try:
-        parsed = json.loads(raw) if raw else None
-    except json.JSONDecodeError:
-        parsed = raw
-    if 200 <= status < 300:
-        for parameter in capture_parameters:
-            identifier = _find_identifier(parsed, parameter)
-            if identifier is not None:
-                CAPTURED_IDENTIFIERS[parameter] = identifier
-    actual = {"status_code": status, "body": parsed}
-    (RESULT_DIRECTORY / f"{case_id}.json").write_text(
-        json.dumps({"actual_result": actual, "execution_time_ms": duration_ms}),
-        encoding="utf-8",
-    )
-    assert status == expected_status, f"Expected HTTP {expected_status}, got {status}; actual={parsed!r}"
-    if expected_body is not None:
-        assert parsed == expected_body, f"Expected body {expected_body!r}, got {parsed!r}"
-    if expected_fields:
-        assert isinstance(parsed, dict), f"Expected JSON object with fields {expected_fields!r}, got {parsed!r}"
-        missing = [field for field in expected_fields if field not in parsed]
-        assert not missing, f"Expected response fields missing: {missing!r}; actual={parsed!r}"
+def _unit_arguments(target, dependency_mock):
+    args = []
+    kwargs = {{}}
+    for parameter in inspect.signature(target).parameters.values():
+        if parameter.name in {{"self", "cls"}}:
+            continue
+        if parameter.kind in {{parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD}}:
+            continue
+        value = _unit_value(parameter.annotation, parameter.name)
+        if parameter.default is not parameter.empty:
+            default_type = type(parameter.default)
+            is_dependency_marker = (
+                default_type.__module__.startswith("fastapi")
+                and default_type.__name__ in {{
+                    "Body", "Cookie", "Depends", "File", "Form", "Header",
+                    "Path", "Query", "Security",
+                }}
+            )
+            if not is_dependency_marker:
+                continue
+        if parameter.kind is parameter.POSITIONAL_ONLY:
+            args.append(value)
+        else:
+            kwargs[parameter.name] = value
+    return args, kwargs
 
-{% for test in tests %}
-def {{ test.function_name }}():
-    _execute(
-        {{ test.case_id }}, {{ test.method }}, {{ test.url_template }},
-        json.loads({{ test.path_parameters_json }}),
-        json.loads({{ test.dependency_parameters_json }}),
-        json.loads({{ test.capture_parameters_json }}),
-        json.loads({{ test.headers_json }}),
-        json.loads({{ test.payload_json }}) if {{ test.has_payload }} else None,
-        {{ test.expected_status }},
-        json.loads({{ test.expected_body_json }}) if {{ test.has_expected_body }} else None,
-        json.loads({{ test.expected_fields_json }}),
-    )
-{% endfor %}
-'''.strip())
+def _record(case_id, value):
+    path = RESULT_DIRECTORY / f"{{case_id}}.json"
+    path.write_text(json.dumps({{"actual_result": {{"return_value": repr(value)}}}}), encoding="utf-8")
+'''.strip()
 
 
 @dataclass(frozen=True)
@@ -123,9 +228,9 @@ class ExecutableTest:
     case_id: str
     function_name: str
     result_key: str
-    method: str
-    url: str
-    expected_result: dict[str, Any]
+    method: str = "UNIT"
+    url: str = ""
+    expected_result: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -137,291 +242,123 @@ class TestBuildResult:
 
 
 class TestFileBuilder:
-    """Compile only explicitly described HTTP cases into a pytest module."""
+    """Build direct-import pytest tests; network targets are never executable."""
 
     def build(
         self,
         test_cases: list[TestCase | RuntimeExecutionTarget],
         *,
         workspace: Path,
-        base_url: str,
+        base_url: str = "",
     ) -> TestBuildResult:
+        del base_url  # Retained in the call signature for workflow API compatibility.
         result_directory = workspace / "runtime-results"
         result_directory.mkdir(parents=True, exist_ok=True)
-        candidates, rejected = [], []
-        used_names: set[str] = set()
+        blocks: list[str] = []
+        executable: list[ExecutableTest] = []
+        rejected: list[dict[str, Any]] = []
+        used: set[str] = set()
         for case in test_cases:
-            case_id = (
-                case.test_case_id
-                if isinstance(case, RuntimeExecutionTarget) else case.id
-            )
-            specification, reason = self._http_specification(case, base_url)
+            case_id, specification = self._specification(case)
             if specification is None:
-                rejected.append(self._not_executable(case, reason or "Missing runtime information"))
+                rejected.append(self._not_executable(case_id))
                 continue
-            name = self._function_name(case_id, used_names)
-            used_names.add(name)
-            candidates.append({
-                "function_name": name,
-                "case_id_value": case_id,
-                "specification": specification,
-            })
-        ordered_candidates = self._resolve_dependencies(candidates)
-        compiled, executable = [], []
-        for candidate in ordered_candidates:
-            specification = candidate["specification"]
-            name = candidate["function_name"]
-            case_id = candidate["case_id_value"]
-            compiled.append({
-                "function_name": name,
-                "case_id": repr(name),
-                "method": repr(specification["method"]),
-                "url_template": repr(specification["url_template"]),
-                "path_parameters_json": repr(json.dumps(
-                    specification["path_parameters"]
-                )),
-                "dependency_parameters_json": repr(json.dumps(
-                    specification["dependency_parameters"]
-                )),
-                "capture_parameters_json": repr(json.dumps(
-                    specification["capture_parameters"]
-                )),
-                "headers_json": repr(json.dumps(specification["headers"])),
-                "payload_json": repr(json.dumps(specification["payload"])),
-                "has_payload": repr(specification["payload"] is not None),
-                "expected_status": specification["expected_status"],
-                "expected_body_json": repr(json.dumps(
-                    specification["expected_body"]
-                )),
-                "has_expected_body": repr(
-                    specification["expected_body"] is not None
-                ),
-                "expected_fields_json": repr(json.dumps(
-                    specification["expected_fields"]
-                )),
-            })
+            name = self._function_name(case_id, used)
+            used.add(name)
+            code = specification.generated_code.replace(
+                "_unit_arguments(target)", "_unit_arguments(target, dependency_mock)"
+            )
+            module_name = self._module_name(specification)
+            code = re.sub(
+                r"module = importlib\.import_module\([^\n]+\)",
+                f"module = _import_unit_module({module_name!r}, {specification.file!r})",
+                code,
+                count=1,
+            )
+            blocks.append(
+                "@pytest.mark.parametrize('_unit_iteration', [0])\n"
+                f"def {name}(dependency_mock, _unit_iteration):\n"
+                + "\n".join(f"    {line}" if line else "" for line in code.splitlines())
+                + f"\n    _record({case_id!r}, locals().get('result'))"
+            )
             executable.append(ExecutableTest(
                 case_id=case_id,
                 function_name=name,
-                result_key=name,
-                method=specification["method"],
-                url=specification["url"],
-                expected_result={
-                    "status_code": specification["expected_status"],
-                    "body": specification["expected_body"],
-                },
+                result_key=case_id,
+                expected_result={"kind": "unit", "symbol": specification.symbol},
             ))
         test_file = None
-        if compiled:
+        if blocks:
             test_file = workspace / "test_runtime_generated.py"
             test_file.write_text(
-                TEST_MODULE_TEMPLATE.render(
-                    tests=compiled, result_directory=repr(str(result_directory))
-                ) + "\n",
+                UNIT_TEST_PREAMBLE.format(result_directory=str(result_directory))
+                + "\n\n" + "\n\n".join(blocks) + "\n",
                 encoding="utf-8",
             )
         return TestBuildResult(test_file, executable, rejected, result_directory)
 
-    def _http_specification(
-        self, case: TestCase | RuntimeExecutionTarget, base_url: str
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        if isinstance(case, RuntimeExecutionTarget):
-            return self._prepared_http_specification(case, base_url)
-        trace = dict(case.traceability or {})
-        route_reference = next(
-            (item for item in trace.get("api_routes", []) if isinstance(item, dict)), {}
-        )
-        route = trace.get("route") or trace.get("endpoint") or route_reference.get("route")
-        method = trace.get("method") or route_reference.get("method")
-        if not isinstance(route, str) or not route.startswith("/"):
-            return None, "A verified HTTP route is required"
-        if not isinstance(method, str) or method.upper() not in {
-            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
-        }:
-            return None, "A supported HTTP method is required"
-        path_parameters = trace.get("path_parameters", {})
-        if not isinstance(path_parameters, dict):
-            return None, "path_parameters must be an object"
-        for key, value in path_parameters.items():
-            route = route.replace("{" + str(key) + "}", str(value))
-        if re.search(r"\{[^{}]+\}", route):
-            return None, "Concrete values for all route parameters are required"
-        expected_status = trace.get("expected_status") or trace.get("status_code")
-        if not isinstance(expected_status, int):
-            explicit = re.search(
-                r"\bHTTP\s+([1-5]\d\d)\b",
-                " ".join(case.expected_results), re.IGNORECASE,
+    @staticmethod
+    def _specification(
+        case: TestCase | RuntimeExecutionTarget,
+    ) -> tuple[str, UnitTestSpecification | None]:
+        if isinstance(case, TestCase):
+            return case.id, case.unit_test
+        if (
+            case.classification == "UNIT"
+            and case.executable
+            and case.module
+            and case.symbol
+            and case.generated_code
+        ):
+            return case.test_case_id, UnitTestSpecification(
+                module=case.module,
+                symbol=case.symbol,
+                file=str(case.traceability.get("file", "")),
+                generated_code=case.generated_code,
             )
-            expected_status = int(explicit.group(1)) if explicit else None
-        if not isinstance(expected_status, int):
-            return None, "An explicit expected HTTP status is required"
-        payload = trace.get("request_payload", trace.get("payload"))
-        if method.upper() in {"POST", "PUT", "PATCH"} and payload is None:
-            return None, "A request payload is required for this HTTP method"
-        if payload is not None and not isinstance(payload, (dict, list)):
-            return None, "The request payload must be JSON-compatible"
-        query = trace.get("query_parameters")
-        if query is not None:
-            if not isinstance(query, dict):
-                return None, "query_parameters must be an object"
-            from urllib.parse import urlencode
-            route = f"{route}?{urlencode(query)}"
+        return case.test_case_id, None
+
+    @staticmethod
+    def _not_executable(case_id: str) -> dict[str, Any]:
+        message = "Only executable Stage 4 unit-test contracts are supported"
         return {
-            "method": method.upper(),
-            "url": base_url.rstrip("/") + route,
-            "url_template": base_url.rstrip("/") + (
-                trace.get("route")
-                or trace.get("endpoint")
-                or route_reference.get("route")
-            ) + (
-                f"?{urlencode(query)}" if query is not None else ""
-            ),
-            "path_parameters": path_parameters,
-            "payload": payload,
-            "expected_status": expected_status,
-            "expected_body": trace.get("expected_response"),
-            "expected_fields": trace.get("expected_response_fields", []),
-            "headers": (
-                trace.get("required_headers", trace.get("headers", {}))
-                if isinstance(
-                    trace.get("required_headers", trace.get("headers", {})),
-                    dict,
-                )
-                else {}
-            ),
-        }, None
-
-    @staticmethod
-    def _prepared_http_specification(
-        case: RuntimeExecutionTarget, base_url: str
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        route = case.route
-        method = case.http_method
-        if not case.executable or case.issues:
-            return None, "Runtime Preparation did not mark this test executable"
-        if not isinstance(route, str) or not route.startswith("/"):
-            return None, "A prepared HTTP route is required"
-        if not isinstance(method, str) or method.upper() not in {
-            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
-        }:
-            return None, "A supported prepared HTTP method is required"
-        route_template = route
-        resolved_route = route
-        for key, value in case.path_parameters.items():
-            resolved_route = resolved_route.replace(
-                "{" + str(key) + "}", str(value)
-            )
-        if re.search(r"\{[^{}]+\}", resolved_route):
-            return None, "Prepared route parameters are incomplete"
-        if case.expected_http_status is None:
-            return None, "A prepared expected HTTP status is required"
-        if case.query_parameters:
-            from urllib.parse import urlencode
-            query = urlencode(case.query_parameters)
-            route_template = f"{route_template}?{query}"
-            resolved_route = f"{resolved_route}?{query}"
-        return {
-            "method": method.upper(),
-            "url": base_url.rstrip("/") + resolved_route,
-            "url_template": base_url.rstrip("/") + route_template,
-            "path_parameters": dict(case.path_parameters),
-            "payload": case.request_payload,
-            "expected_status": case.expected_http_status,
-            "expected_body": case.expected_response,
-            "expected_fields": list(case.expected_response_fields),
-            "headers": dict(case.required_headers),
-        }, None
-
-    @staticmethod
-    def _resolve_dependencies(
-        candidates: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Attach resource-ID dependencies and return a stable topological order."""
-        dependencies: dict[int, list[int]] = {
-            index: [] for index in range(len(candidates))
-        }
-        for candidate in candidates:
-            specification = candidate["specification"]
-            specification["dependency_parameters"] = []
-            specification["capture_parameters"] = []
-
-        for dependent_index, dependent in enumerate(candidates):
-            specification = dependent["specification"]
-            template = specification["url_template"].split("?", 1)[0]
-            for parameter in re.findall(r"\{([^{}:]+)(?::[^{}]+)?\}", template):
-                collection_url = template.split(
-                    "{" + parameter, 1
-                )[0].rstrip("/")
-                creator_index = next(
-                    (
-                        index
-                        for index, candidate in enumerate(candidates)
-                        if index != dependent_index
-                        and candidate["specification"]["method"] == "POST"
-                        and candidate["specification"]["url_template"].split(
-                            "?", 1
-                        )[0].rstrip("/") == collection_url
-                    ),
-                    None,
-                )
-                if creator_index is None:
-                    continue
-                specification["dependency_parameters"].append(parameter)
-                creator_specification = candidates[
-                    creator_index
-                ]["specification"]
-                if parameter not in creator_specification["capture_parameters"]:
-                    creator_specification["capture_parameters"].append(parameter)
-                dependencies[dependent_index].append(creator_index)
-
-        ordered_indices: list[int] = []
-        visiting: set[int] = set()
-        visited: set[int] = set()
-
-        def visit(index: int) -> None:
-            if index in visited:
-                return
-            if index in visiting:
-                return
-            visiting.add(index)
-            for prerequisite in dependencies[index]:
-                visit(prerequisite)
-            visiting.remove(index)
-            visited.add(index)
-            ordered_indices.append(index)
-
-        for index in range(len(candidates)):
-            visit(index)
-        return [candidates[index] for index in ordered_indices]
-
-    @staticmethod
-    def _function_name(case_id: str, used: set[str]) -> str:
-        base = "test_" + re.sub(r"[^A-Za-z0-9_]", "_", case_id).strip("_").casefold()
-        base = base if base != "test_" else "test_generated"
-        candidate, index = base, 2
-        while candidate in used:
-            candidate, index = f"{base}_{index}", index + 1
-        return candidate
-
-    @staticmethod
-    def _not_executable(
-        case: TestCase | RuntimeExecutionTarget, reason: str
-    ) -> dict[str, Any]:
-        expected = (
-            {"status_code": case.expected_http_status,
-             "body": case.expected_response}
-            if isinstance(case, RuntimeExecutionTarget)
-            else {"description": case.expected_results}
-        )
-        return {
-            "test_case_id": (
-                case.test_case_id
-                if isinstance(case, RuntimeExecutionTarget) else case.id
-            ),
+            "test_case_id": case_id,
             "runtime_status": "NotExecutable",
-            "expected_result": expected,
+            "expected_result": {"kind": "unit"},
             "actual_result": None,
-            "assertion_failure": reason,
+            "assertion_failure": message,
             "logs": None,
             "execution_time_ms": 0.0,
         }
+
+    @staticmethod
+    def _module_name(specification: UnitTestSpecification) -> str:
+        raw_parts = list(
+            Path(specification.file.replace("\\", "/")).with_suffix("").parts
+        )
+        if raw_parts and raw_parts[-1] == "__init__":
+            raw_parts.pop()
+        if not raw_parts:
+            raw_parts = specification.module.split(".")
+        normalized = []
+        for part in raw_parts:
+            value = re.sub(r"\W+", "_", part).strip("_") or "module"
+            if value[0].isdigit():
+                value = f"_{value}"
+            normalized.append(value)
+        return ".".join(normalized)
+
+    @staticmethod
+    def _function_name(case_id: str, used: set[str]) -> str:
+        base = "test_" + re.sub(r"[^a-zA-Z0-9_]+", "_", case_id).strip("_").lower()
+        if not base[5:] or base[5].isdigit():
+            base = "test_case_" + base[5:]
+        candidate = base
+        index = 2
+        while candidate in used:
+            candidate = f"{base}_{index}"
+            index += 1
+        return candidate
+
+
+__all__ = ["ExecutableTest", "TestBuildResult", "TestFileBuilder"]

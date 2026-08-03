@@ -23,6 +23,7 @@ def _generation_service(generation: dict) -> tuple[CodeUnderstandingService, Mag
     service._code_understanding_repository.get_by_id.return_value = run
     service._test_generation_agent = MagicMock()
     service._test_generation_agent.generate.return_value = generation
+    service._test_generation_agent.is_current_output.return_value = True
     service._cache_manager = MagicMock()
     service._generation_cache_key = MagicMock(return_value="test-generation:key")
     return service, service._cache_manager, service._test_generation_agent, run
@@ -63,6 +64,30 @@ def test_generation_cache_hit_skips_llm_and_persists_cached_suite() -> None:
         run, cached
     )
     cache.set.assert_not_called()
+
+
+def test_stale_generation_cache_is_regenerated() -> None:
+    fresh = {
+        "generated_test_cases": [{"id": "TC-fresh"}],
+        "generation_status": "complete",
+    }
+    stale = {
+        "generated_test_cases": [{"id": "TC-stale"}],
+        "generation_status": "complete",
+    }
+    service, cache, agent, run = _generation_service(fresh)
+    cache.get.return_value = stale
+    cache.set.return_value = True
+    agent.is_current_output.return_value = False
+
+    result = service.generate_test_cases(run.project_id, run.id)
+
+    assert result == fresh
+    agent.generate.assert_called_once()
+    service._code_understanding_repository.save_test_generation.assert_called_once_with(
+        run, fresh
+    )
+    cache.set.assert_called_once()
 
 
 def test_partial_generation_is_not_cached() -> None:

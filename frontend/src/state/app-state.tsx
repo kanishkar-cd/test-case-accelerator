@@ -9,6 +9,7 @@ export interface Artifacts {
   generation?: TestGeneration
   verification?: VerificationResult
   quality?: QualityLoop
+  runtimePreparation?: Record<string, unknown>
 }
 
 export type UploadMode = 'zip' | 'github'
@@ -44,6 +45,7 @@ interface AppState {
   activeProjectId: string; setActiveProjectId: (value: string) => void
   artifacts: Artifacts; setArtifacts: (value: Artifacts | ((current: Artifacts) => Artifacts)) => void
   artifactsLoading: boolean
+  refreshProjectArtifacts: (projectId: string) => Promise<void>
   activities: Activity[]; record: (label: string, detail: string) => void
   uploadMode: UploadMode | null; openUpload: (mode: UploadMode) => void; closeUpload: () => void
   jobs: Record<string, PipelineJob>; startSecurityScan: (project: Project) => void; retrySecurityScan: (project: Project) => void; startPipeline: (project: Project) => void; resumePipeline: (project: Project) => void
@@ -230,6 +232,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const refreshProjects = async () => {
     const response = await api.projects(0, 100)
     setProjects(response.items)
+  }
+  const refreshProjectArtifacts = async (projectId: string) => {
+    const state = await api.pipelineState(projectId)
+    setProjectArtifacts(projectId, {
+      securityScan: state.security_scan ?? undefined,
+      dependency: state.dependency ?? undefined,
+      understanding: state.understanding ?? undefined,
+      generation: state.generation ?? undefined,
+      verification: state.verification ?? undefined,
+      quality: state.quality ?? undefined,
+      runtimePreparation: state.runtime_preparation ?? undefined,
+    })
   }
   const removeProject = (id: string) => {
     setProjects(projects.filter((project) => project.id !== id))
@@ -687,7 +701,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [activeProjectId, projects])
 
   const value = useMemo(() => ({
-    projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading,
+    projects, setProjects, refreshProjects, removeProject, activeProjectId, setActiveProjectId, artifacts, setArtifacts, artifactsLoading, refreshProjectArtifacts,
     activities, record, uploadMode, openUpload: setUploadMode,
     closeUpload: () => setUploadMode(null), jobs, startSecurityScan, retrySecurityScan, startPipeline, resumePipeline,
     developerMode: (projectId: string) => Boolean(developerModes[projectId]),

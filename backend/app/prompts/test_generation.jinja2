@@ -1,24 +1,24 @@
-Generate grounded test cases in these categories: {{ categories | join(", ") }}.
-Return `{"test_cases": [...]}` matching the supplied schema. Cover every target,
-branch, and edge case with positive and applicable negative or boundary tests.
-Use only supplied grounding facts for traceability.
+Generate source-grounded pytest unit tests for these categories:
+{{ categories | join(", ") }}.
+
+Tests must import Python modules and invoke functions, classes, or methods
+directly. Use Arrange/Act/Assert, pytest fixtures, parameterization, and
+unittest.mock patch/MagicMock for constructor and call dependencies. Cover
+returns, raised exceptions, branches, boundaries, negative inputs, and observed
+side effects. Never generate HTTP routes, status codes, request payloads,
+response bodies, Uvicorn startup, urllib, or network requests.
+
+Return `{"test_cases": [...]}` matching the supplied schema. Every test must
+include explicit file and symbol traceability and an executable unit-test
+contract. Use only supplied repository behavior facts.
 
 {% if payload.regeneration_feedback %}
-Repair each failed or partially verified test identified below. Preserve its
-target and intent; do not create unrelated tests. Add a new test only for an
-explicit missing-coverage item. Return at most
-{{ payload.requested_regenerated_count }} repaired or missing-coverage tests,
-not the existing suite. Do not reproduce the existing suite.
-Target grounding:
-{{ payload.regeneration_feedback.grounding | tojson }}
-Stage 5 repair feedback:
-{{ payload.regeneration_feedback.feedback | tojson }}
+Repair only the failed or incomplete unit contracts below:
+{{ payload.regeneration_feedback | tojson }}
 {% elif payload.coverage_completion_gaps %}
-Generate tests only for these uncovered requirements:
+Generate only the missing unit behaviors:
 {{ payload.coverage_completion_gaps | tojson }}
-Grounding:
-{{ payload.generation_context | tojson }}
 {% else %}
-Grounding:
+Repository behavior:
 {{ payload.generation_context | tojson }}
 {% endif %}

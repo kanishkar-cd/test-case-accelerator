@@ -127,9 +127,7 @@ CodeUnderstandingAgentDependency = Annotated[
 def get_test_generation_agent() -> TestGenerationAgent:
     return TestGenerationAgent(
         model_name=settings.groq_model,
-        client=_get_structured_output_client(
-            max_completion_tokens=settings.test_generation_max_completion_tokens
-        ),
+        deterministic_mode=True,
         max_batch_functions=settings.test_generation_batch_max_functions,
         estimated_tokens_per_case=settings.test_generation_estimated_tokens_per_case,
         safe_output_tokens=settings.test_generation_safe_output_tokens,
@@ -144,7 +142,6 @@ TestGenerationAgentDependency = Annotated[
 
 def get_test_verification_agent() -> TestVerificationAgent:
     return TestVerificationAgent(
-        client=_get_structured_output_client(),
         model_name=settings.groq_model,
         max_provider_attempts=1,
         retry_base_delay=settings.test_verification_retry_base_delay,
@@ -161,7 +158,7 @@ TestVerificationAgentDependency = Annotated[
 
 def get_test_quality_evaluation_agent() -> TestQualityEvaluationAgent:
     return TestQualityEvaluationAgent(
-        client=_get_structured_output_client(), model_name=settings.groq_model
+        model_name=settings.groq_model
     )
 
 

@@ -18,6 +18,7 @@ class RuntimeTestClassification(StrEnum):
     HTTP = "HTTP"
     UNIT = "UNIT"
     INTEGRATION = "INTEGRATION"
+    NON_HTTP = "NON_HTTP"
 
 
 class RuntimeExecutionTarget(BaseModel):
@@ -39,6 +40,9 @@ class RuntimeExecutionTarget(BaseModel):
     executable: bool = False
     traceability: dict[str, Any] = Field(default_factory=dict)
     issues: list[RuntimePreparationIssue] = Field(default_factory=list)
+    module: str | None = None
+    symbol: str | None = None
+    generated_code: str | None = None
 
 
 class RuntimeExecutionPlan(BaseModel):

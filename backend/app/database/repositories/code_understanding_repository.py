@@ -158,6 +158,34 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run, method="prepare_retry")
         return run
 
+    def prepare_forced_rerun(
+        self, run: CodeUnderstandingRun, *, start_stage: str
+    ) -> CodeUnderstandingRun:
+        """Atomically invalidate a completed stage and every downstream artifact."""
+        invalidated = {
+            "stage_4": (
+                "test_generation", "test_verification",
+                "quality_evaluation", "quality_optimization",
+                "quality_checkpoint", "runtime_execution_plan",
+            ),
+        }
+        keys = invalidated.get(start_stage)
+        if keys is None:
+            raise ValueError(f"Unsupported forced rerun stage: {start_stage}")
+        result = dict(run.result or {})
+        for key in keys:
+            result.pop(key, None)
+        run.result = result
+        run.status = CodeUnderstandingStatus.RUNNING
+        run.started_at = datetime.now(UTC)
+        run.finished_at = None
+        run.error_message = None
+        run.failed_stage = None
+        run.failure_reason = None
+        run.last_successful_stage = "stage_3"
+        self._commit_and_refresh(run, method="prepare_forced_rerun")
+        return run
+
     def mark_stage_completed(
         self, run: CodeUnderstandingRun, stage: str
     ) -> CodeUnderstandingRun:
@@ -184,6 +212,7 @@ class CodeUnderstandingRepository:
     ) -> CodeUnderstandingRun:
         """Atomically persist Stage 4-6 optimization without replacing Stage 3 data."""
         result = dict(run.result or {})
+        self._version_artifact(result, "quality_optimization", optimization)
         result.update(
             {
                 "test_generation": optimization["test_generation"],
@@ -220,6 +249,7 @@ class CodeUnderstandingRepository:
     ) -> CodeUnderstandingRun:
         """Persist Runtime Preparation without replacing Stage 3-6 artifacts."""
         result = dict(run.result or {})
+        self._version_artifact(result, "runtime_execution_plan", runtime_execution_plan)
         result["runtime_execution_plan"] = runtime_execution_plan
         run.result = result
         run.last_successful_stage = "runtime_preparation"
@@ -233,11 +263,14 @@ class CodeUnderstandingRepository:
     ) -> CodeUnderstandingRun:
         """Persist Stage 4 and invalidate artifacts derived from an older suite."""
         result = dict(run.result or {})
+        self._version_artifact(result, "test_generation", generation)
         result["test_generation"] = generation
         for key in (
             "test_verification",
             "quality_evaluation",
             "quality_optimization",
+            "quality_checkpoint",
+            "runtime_execution_plan",
         ):
             result.pop(key, None)
         run.result = result
@@ -252,6 +285,7 @@ class CodeUnderstandingRepository:
     ) -> CodeUnderstandingRun:
         """Persist Stage 5 without replacing Stage 3 or Stage 4 artifacts."""
         result = dict(run.result or {})
+        self._version_artifact(result, "test_verification", verification)
         result["test_verification"] = verification
         result.pop("quality_evaluation", None)
         result.pop("quality_optimization", None)
@@ -259,6 +293,29 @@ class CodeUnderstandingRepository:
         run.last_successful_stage = "stage_5"
         self._commit_and_refresh(run, method="save_test_verification")
         return run
+
+    @staticmethod
+    def _version_artifact(
+        result: dict[str, Any], stage: str, artifact: dict[str, Any]
+    ) -> None:
+        """Append an immutable JSON snapshot before updating the active pointer."""
+        import hashlib
+        import json
+
+        versions = dict(result.get("artifact_versions") or {})
+        history = list(versions.get(stage) or [])
+        canonical = json.dumps(
+            artifact, sort_keys=True, separators=(",", ":"), default=str
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if not history or history[-1].get("content_hash") != digest:
+            history.append({
+                "version": len(history) + 1,
+                "content_hash": digest,
+                "artifact": json.loads(canonical),
+            })
+        versions[stage] = history
+        result["artifact_versions"] = versions
 
     def save_stage3_result(
         self,

@@ -21,8 +21,10 @@ from .coverage_analyzer import CoverageAnalyzer
 from .deduplicator import Deduplicator
 from .priority_engine import PriorityEngine
 from .prompt_builder import PromptBuilder
+from .scenario_planner import ExecutableScenarioPlanner, PLANNER_VERSION
 from .traceability_mapper import TraceabilityMapper
 from .lifecycle_detector import LifecycleDetector
+from .deterministic_unit_generator import DeterministicUnitTestGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,9 @@ class TestGenerationAgent:
         coverage_analyzer: CoverageAnalyzer | None = None,
         traceability_mapper: TraceabilityMapper | None = None,
         lifecycle_detector: LifecycleDetector | None = None,
+        scenario_planner: ExecutableScenarioPlanner | None = None,
+        unit_generator: DeterministicUnitTestGenerator | None = None,
+        deterministic_mode: bool = False,
         max_batch_functions: int = 4,
         estimated_tokens_per_case: int = 650,
         safe_output_tokens: int = 12_000,
@@ -86,6 +91,9 @@ class TestGenerationAgent:
         self._coverage_analyzer = coverage_analyzer or CoverageAnalyzer()
         self._traceability_mapper = traceability_mapper or TraceabilityMapper()
         self._lifecycle_detector = lifecycle_detector or LifecycleDetector()
+        self._scenario_planner = scenario_planner or ExecutableScenarioPlanner()
+        self._unit_generator = unit_generator or DeterministicUnitTestGenerator()
+        self._deterministic_mode = deterministic_mode
         self._max_batch_functions = max_batch_functions
         self._estimated_tokens_per_case = estimated_tokens_per_case
         self._safe_output_tokens = safe_output_tokens
@@ -103,8 +111,30 @@ class TestGenerationAgent:
             "max_batch_functions": self._max_batch_functions,
             "estimated_tokens_per_case": self._estimated_tokens_per_case,
             "safe_output_tokens": self._safe_output_tokens,
+            "scenario_planner_version": PLANNER_VERSION,
+            "unit_generator_version": self._unit_generator.VERSION,
+            "deterministic_mode": self._deterministic_mode,
             "categories": [item.value for item in Category],
         }
+
+    @staticmethod
+    def is_current_output(
+        output: object, stage3_payload: dict[str, Any]
+    ) -> bool:
+        """Return whether persisted Stage 4 output used the active planner."""
+        if not isinstance(output, dict):
+            return False
+        cases = output.get("generated_test_cases")
+        if not isinstance(cases, list):
+            return False
+        return bool(cases) and all(
+            isinstance(case, dict)
+            and isinstance(case.get("unit_test"), dict)
+            and isinstance(case.get("traceability"), dict)
+            and case["traceability"].get("stage4_generator_version")
+            == DeterministicUnitTestGenerator.VERSION
+            for case in cases
+        )
 
     def _call_llm(
         self, prompt: str, estimated_cases: int = 1, *,
@@ -177,18 +207,17 @@ class TestGenerationAgent:
     def generate(
         self, stage3_payload: dict[str, Any], categories: list[str] | None = None
     ) -> dict[str, Any]:
+        # Stage 4 is intentionally deterministic. ``categories`` and the legacy
+        # structured-output client remain accepted for API compatibility only.
+        if self._deterministic_mode or self._client is None:
+            return self._unit_generator.generate(stage3_payload)
+        # Explicitly injected legacy clients remain supported for compatibility
+        # with stored workflows during migration; production wiring is deterministic.
         if "regeneration_plan" in stage3_payload:
             try:
                 return self._generate_single(stage3_payload, categories)
             except TestGenerationProviderExhaustedError as error:
-                logger.warning(
-                    "Stage 6 regeneration providers exhausted; preserving "
-                    "the evaluated suite reason=%s",
-                    error.reason,
-                )
-                return self._partial_result(
-                    stage3_payload, reason=error.reason
-                )
+                return self._partial_result(stage3_payload, reason=error.reason)
         batches = self._generation_batches(stage3_payload)
         if len(batches) == 1:
             return self._generate_scope_with_split(batches[0], categories)
@@ -796,7 +825,8 @@ class TestGenerationAgent:
             traced, stage3_payload
         )
         canonical = self._canonicalize_scenarios(supported, stage3_payload)
-        return self._deduplicator.deduplicate(canonical)
+        deduplicated = self._deduplicator.deduplicate(canonical)
+        return self._scenario_planner.plan(deduplicated, stage3_payload)
 
     @staticmethod
     def _filter_unsupported_expectations(

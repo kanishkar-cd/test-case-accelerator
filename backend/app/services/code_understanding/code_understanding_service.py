@@ -152,6 +152,58 @@ class CodeUnderstandingService:
             resume_run_id=run.id,
         )
 
+    def force_rerun(
+        self,
+        project_id: uuid.UUID,
+        dependency_run_id: uuid.UUID,
+        *,
+        start_stage: str,
+    ) -> CodeUnderstandingRun:
+        """Rerun a completed pipeline from an explicitly selected stage."""
+        if start_stage != "test_generation":
+            raise CodeUnderstandingRunNotReadyError(
+                "Forced rerun currently supports test_generation only"
+            )
+        runs = self._code_understanding_repository.get_by_dependency_run_id(
+            dependency_run_id
+        )
+        run = next(
+            (
+                item for item in runs
+                if item.project_id == project_id
+                and item.status == CodeUnderstandingStatus.COMPLETED
+            ),
+            None,
+        )
+        if run is None:
+            raise CodeUnderstandingRunNotReadyError(
+                "A completed pipeline run is required for forced rerun"
+            )
+        invalidated = [
+            "test_generation",
+            "test_verification",
+            "quality_evaluation",
+            "quality_optimization",
+            "quality_checkpoint",
+            "runtime_execution_plan",
+        ]
+        logger.info("Starting rerun from Stage 4")
+        logger.info("Invalidated: %s", ", ".join(invalidated))
+        self._code_understanding_repository.prepare_forced_rerun(
+            run, start_stage="stage_4"
+        )
+        regenerated = self._execute_understanding(
+            run.project_id,
+            run.dependency_run_id,
+            include_pipeline=True,
+            resume_run_id=run.id,
+        )
+        logger.info(
+            "Regenerated: test_generation, test_verification, "
+            "quality_evaluation, quality_optimization, runtime_execution_plan"
+        )
+        return regenerated
+
     def understand(
         self,
         project_id: uuid.UUID,
@@ -252,7 +304,14 @@ class CodeUnderstandingService:
             if stage3_payload and "project_summary" in stage3_payload:
                 logger.info("Skipping completed Stage 3.")
                 from app.agents.code_understanding.agent import CodeUnderstandingResult
-                stage3_clean = {k: v for k, v in stage3_payload.items() if k not in ("test_generation", "test_verification", "quality_evaluation", "quality_optimization")}
+                stage3_clean = {
+                    key: value for key, value in stage3_payload.items()
+                    if key not in (
+                        "test_generation", "test_verification",
+                        "quality_evaluation", "quality_optimization",
+                        "quality_checkpoint", "runtime_execution_plan",
+                    )
+                }
                 result = CodeUnderstandingResult.model_validate(stage3_clean)
             else:
                 logger.info("Continuing to Stage 3.")
@@ -353,16 +412,35 @@ class CodeUnderstandingService:
             stage4_output = None
             if test_gen_agent is not None:
                 current_stage = "stage_4"
-                if stage3_payload.get("test_generation") is not None:
+                persisted_generation = stage3_payload.get("test_generation")
+                current_generation = (
+                    persisted_generation is not None
+                    and test_gen_agent.is_current_output(
+                        persisted_generation, stage3_payload
+                    )
+                )
+                if current_generation:
                     logger.info("Skipping completed Stage 4.")
-                    stage4_output = stage3_payload["test_generation"]
+                    stage4_output = persisted_generation
                 else:
+                    if persisted_generation is not None:
+                        logger.info(
+                            "Invalidating stale Stage 4 output: lifecycle planner "
+                            "version is missing or outdated."
+                        )
+                        for key in (
+                            "test_verification", "quality_evaluation",
+                            "quality_optimization", "quality_checkpoint",
+                            "runtime_execution_plan",
+                        ):
+                            stage3_payload.pop(key, None)
                     logger.info("Continuing to Stage 4.")
                     self._dependency_repository.save_analysis_status(dependency_run_id, 4, "test_generation", "running")
                     stage4_output = test_gen_agent.generate(stage3_payload)
                     stage3_payload["test_generation"] = stage4_output
                     self._code_understanding_repository.save_test_generation(run, stage4_output)
                     self._dependency_repository.save_analysis_status(dependency_run_id, 4, "test_generation", "completed")
+                self._log_test_execution_metadata("stage4", stage4_output)
 
             # ---- Stage 5 & 6: Test Verification & Quality Loop ----
             if include_pipeline and stage4_output is not None:
@@ -414,6 +492,13 @@ class CodeUnderstandingService:
                     )
                     stage3_payload["quality_optimization"] = quality.model_dump(
                         mode="json"
+                    )
+                    self._log_test_execution_metadata(
+                        "stage5_quality_optimized",
+                        {"generated_test_cases": [
+                            item.model_dump(mode="json")
+                            for item in quality.optimized_test_suite
+                        ]},
                     )
                     self._code_understanding_repository.save_quality_optimization(
                         run, stage3_payload["quality_optimization"]
@@ -505,7 +590,12 @@ class CodeUnderstandingService:
         ) if cache_manager is not None else None
         if cache_key is not None:
             cached = cache_manager.get(cache_key)
-            if self._is_completed_generation(cached):
+            if (
+                self._is_completed_generation(cached)
+                and self._test_generation_agent.is_current_output(
+                    cached, stage3_payload
+                )
+            ):
                 logger.info("CACHE HIT stage=test-generation project_id=%s", project_id)
                 # PostgreSQL remains authoritative even when computation is skipped.
                 self._code_understanding_repository.save_test_generation(run, cached)
@@ -533,6 +623,30 @@ class CodeUnderstandingService:
                     "CACHE STORE stage=test-generation project_id=%s", project_id
                 )
         return generation
+
+    @staticmethod
+    def _log_test_execution_metadata(stage: str, generation: object) -> None:
+        if not isinstance(generation, dict):
+            return
+        cases = generation.get("generated_test_cases", [])
+        logger.info(
+            "Pipeline test metadata stage=%s cases=%s",
+            stage,
+            [
+                {
+                    "test_case_id": case.get("id"),
+                    "path_parameters": trace.get("path_parameters"),
+                    "dependency_metadata": trace.get("depends_on"),
+                    "capture_metadata": trace.get("identifier_fields"),
+                    "payload": trace.get("request_payload"),
+                    "order": index,
+                }
+                for index, case in enumerate(cases)
+                if isinstance(case, dict)
+                and isinstance((trace := case.get("traceability")), dict)
+                and trace.get("method")
+            ],
+        )
 
     def _generation_cache_key(
         self,
@@ -921,6 +1035,7 @@ class CodeUnderstandingService:
             )
             cached = self._cache_manager.get(cache_key)
             if isinstance(cached, dict):
+                self._log_runtime_plan_metadata("runtime_plan_cache", cached)
                 return cached
         service = getattr(
             self, "_runtime_preparation_service", None
@@ -928,12 +1043,38 @@ class CodeUnderstandingService:
         plan = service.prepare(
             optimized_test_suite, stage3_payload
         ).model_dump(mode="json")
+        self._log_runtime_plan_metadata("runtime_plan_prepared", plan)
         if cache_key is not None:
             self._cache_manager.set(
                 cache_key, plan,
                 ttl=getattr(self, "_runtime_preparation_cache_ttl", int(CacheTTL.QUALITY_CACHE)),
             )
         return plan
+
+    @staticmethod
+    def _log_runtime_plan_metadata(stage: str, plan: dict) -> None:
+        logger.info(
+            "Pipeline runtime-plan metadata stage=%s targets=%s",
+            stage,
+            [
+                {
+                    "test_case_id": target.get("test_case_id"),
+                    "path_parameters": target.get("path_parameters"),
+                    "dependency_metadata": (
+                        target.get("traceability", {}).get("depends_on")
+                        if isinstance(target.get("traceability"), dict) else None
+                    ),
+                    "capture_metadata": (
+                        target.get("traceability", {}).get("identifier_fields")
+                        if isinstance(target.get("traceability"), dict) else None
+                    ),
+                    "payload": target.get("request_payload"),
+                    "order": index,
+                }
+                for index, target in enumerate(plan.get("targets", []))
+                if isinstance(target, dict)
+            ],
+        )
 
     def _quality_cache_key(
         self,

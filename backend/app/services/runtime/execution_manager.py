@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import time
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,8 @@ class ExecutionManager:
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="testforge-runtime-") as temporary:
             workspace = Path(temporary)
+            runtime_source = workspace / "source"
+            shutil.copytree(source_directory, runtime_source)
             build = self._builder.build(
                 test_cases, workspace=workspace, base_url=base_url
             )
@@ -52,14 +55,19 @@ class ExecutionManager:
             results.extend(build.not_executable)
             if build.test_file is not None:
                 pytest_result = self._runner.run(
-                    build.test_file, timeout_seconds=timeout_seconds
+                    build.test_file,
+                    timeout_seconds=timeout_seconds,
+                    python_path=runtime_source,
                 )
                 results.extend(self._collector.collect(
                     pytest_result, build.executable, build.result_directory
                 ))
             duration_ms = (time.perf_counter() - started) * 1000
+            summary = self._reporter.summary(results)
+            if build.test_file is not None and pytest_result.coverage_percent is not None:
+                summary["coverage_percent"] = pytest_result.coverage_percent
             return ExecutionOutcome(
                 results=results,
-                summary=self._reporter.summary(results),
+                summary=summary,
                 duration_ms=duration_ms,
             )

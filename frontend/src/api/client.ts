@@ -53,4 +53,8 @@ export const api = {
   runtimeValidation: (runId: string) => request<RuntimeValidationRun>(`/runtime-validations/${runId}`),
   runtimeValidationReport: (runId: string) => request<RuntimeValidationReport>(`/runtime-validations/${runId}/report`),
   resume: (projectId: string) => request<WorkflowResponse>(`/workflows/${projectId}/resume`, { method: 'POST' }),
+  regenerateFromStage4: (projectId: string) => request<WorkflowResponse>(`/workflows/${projectId}/resume`, json({
+    start_stage: 'test_generation',
+    force: true,
+  })),
 }

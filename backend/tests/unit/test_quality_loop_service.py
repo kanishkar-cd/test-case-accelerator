@@ -6,8 +6,8 @@ from app.schemas.test_quality import (
     RegenerationPlan,
 )
 from app.services.quality_loop_service import QualityLoopService
-from app.schemas.test_case import TestCase, TestGenerationResult
-from app.schemas.test_verification import TestVerificationResult
+from app.schemas import test_case as test_case_schema
+from app.schemas import test_verification as verification_schema
 
 
 def _case(case_id, title):
@@ -87,7 +87,7 @@ def _evaluation(score, iteration, improve=None, replace=None, missing=None):
 def test_repaired_name_normalization_removes_repeated_suffixes() -> None:
     payload = _case("TC-1", "Reject not-not-user - Repaired - Repaired")
     normalized = QualityLoopService._normalize_repaired_case(
-        TestCase.model_validate(payload)
+        test_case_schema.TestCase.model_validate(payload)
     )
 
     assert normalized.title == "Reject not-user - Repaired"
@@ -112,9 +112,9 @@ def test_merge_keeps_strongest_semantic_variant_and_removes_duplicate_ids() -> N
     }]
 
     merged, verification, _ = QualityLoopService._merge_regenerated(
-        [TestCase.model_validate(original_payload)],
+        [test_case_schema.TestCase.model_validate(original_payload)],
         existing,
-        [TestCase.model_validate(repaired_payload)],
+        [test_case_schema.TestCase.model_validate(repaired_payload)],
         regenerated,
         [],
     )
@@ -140,7 +140,7 @@ def test_merge_filters_unsupported_endpoint_expectation() -> None:
     }
 
     merged, combined, _ = QualityLoopService._merge_regenerated(
-        [TestCase.model_validate(payload)], verification, [], _verification({}), []
+        [test_case_schema.TestCase.model_validate(payload)], verification, [], _verification({}), []
     )
 
     assert merged == []
@@ -161,9 +161,9 @@ def test_merge_removes_contradictory_scenario_expectations() -> None:
     regenerated["results"][0]["confidence"] = 0.8
 
     merged, _, _ = QualityLoopService._merge_regenerated(
-        [TestCase.model_validate(first)],
+        [test_case_schema.TestCase.model_validate(first)],
         existing,
-        [TestCase.model_validate(second)],
+        [test_case_schema.TestCase.model_validate(second)],
         regenerated,
         [],
     )
@@ -186,10 +186,10 @@ def test_final_suite_contains_only_unique_verified_supported_scenarios() -> None
 
     final_generation, final_verification = (
         QualityLoopService._finalize_verified_suite(
-            TestGenerationResult.model_validate(
+            test_case_schema.TestGenerationResult.model_validate(
                 _generation([first, duplicate, weak])
             ),
-            TestVerificationResult.model_validate(
+            verification_schema.TestVerificationResult.model_validate(
                 _verification({
                     "TC-1": "Verified",
                     "TC-2": "Verified",

@@ -21,6 +21,7 @@ from app.agents.code_understanding.agent import (
     FunctionDescription,
     ImportDescription,
     ModuleDescription,
+    RepositoryBehaviorContext,
     SecurityFindingDescription,
     SQLAlchemyColumnDescription,
     SQLAlchemySessionFactoryDescription,
@@ -122,6 +123,7 @@ class PythonStaticAnalyzer:
                         decorators=[ast.unparse(item) for item in node.decorator_list],
                         methods=[item.name for item in methods],
                         sqlalchemy_model_usage=usage,
+                        constructor_dependencies=self._constructor_dependencies(methods),
                         security_findings=related,
                     ))
                     symbols.append(self._symbol(
@@ -285,6 +287,29 @@ class PythonStaticAnalyzer:
                 )
                 for item in modules
             ],
+            repository_behavior=RepositoryBehaviorContext(
+                modules=sorted(modules, key=lambda item: item.file),
+                functions=sorted(functions, key=lambda item: item.qualified_name),
+                classes=sorted(classes, key=lambda item: item.qualified_name),
+                call_graph=sorted(
+                    call_graph,
+                    key=lambda item: (item.caller, item.line, item.callee),
+                ),
+                dependency_graph=[
+                    {"source": module.name, "target": dependency}
+                    for module in sorted(modules, key=lambda item: item.name)
+                    for dependency in sorted(module.imports)
+                ],
+                side_effects={
+                    item.qualified_name: item.side_effects
+                    for item in functions if item.side_effects
+                },
+                exceptions={
+                    item.qualified_name: item.exceptions
+                    for item in functions if item.exceptions
+                },
+                business_rules=business_rules,
+            ),
         )
         result.assert_no_ellipsis()
         return result
@@ -357,8 +382,42 @@ class PythonStaticAnalyzer:
             calls=calls,
             exceptions=exceptions,
             sqlalchemy_model_usage=cls._sqlalchemy_usage(node),
+            side_effects=cls._side_effects(node),
             security_findings=cls._related_findings(findings, file, node),
         )
+
+    @staticmethod
+    def _constructor_dependencies(
+        methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
+    ) -> list[str]:
+        constructor = next((item for item in methods if item.name == "__init__"), None)
+        if constructor is None:
+            return []
+        return [
+            item.arg
+            for item in [
+                *constructor.args.posonlyargs,
+                *constructor.args.args,
+                *constructor.args.kwonlyargs,
+            ]
+            if item.arg not in {"self", "cls"}
+        ]
+
+    @staticmethod
+    def _side_effects(node: ast.AST) -> list[str]:
+        markers = {
+            "add": "database_write", "delete": "database_write",
+            "commit": "database_commit", "rollback": "database_rollback",
+            "write": "filesystem_write", "unlink": "filesystem_delete",
+            "send": "external_message", "publish": "external_message",
+        }
+        return sorted({
+            markers[item.func.attr]
+            for item in ast.walk(node)
+            if isinstance(item, ast.Call)
+            and isinstance(item.func, ast.Attribute)
+            and item.func.attr in markers
+        })
 
     @staticmethod
     def _symbol(

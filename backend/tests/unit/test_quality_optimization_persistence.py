@@ -108,15 +108,68 @@ def test_repository_persists_generation_and_invalidates_downstream() -> None:
         "test_verification": {"stale": True},
         "quality_evaluation": {"stale": True},
         "quality_optimization": {"stale": True},
+        "quality_checkpoint": {"stale": True},
+        "runtime_execution_plan": {"stale": True},
     }
     generation = {"generated_test_cases": [], "total_generated": 0}
 
     repository.save_test_generation(run, generation)
 
-    assert run.result == {
-        "project_summary": "Preserve me",
-        "test_generation": generation,
+    assert run.result["project_summary"] == "Preserve me"
+    assert run.result["test_generation"] == generation
+    version = run.result["artifact_versions"]["test_generation"][0]
+    assert version["version"] == 1
+    assert version["artifact"] == generation
+    assert len(version["content_hash"]) == 64
+    session.commit.assert_called_once_with()
+    session.refresh.assert_called_once_with(run)
+
+
+def test_repository_versions_regenerated_stage_artifacts_immutably() -> None:
+    session = Mock()
+    repository = CodeUnderstandingRepository(session)
+    run = Mock(spec=CodeUnderstandingRun)
+    run.id = uuid.uuid4()
+    run.result = {"project_summary": "Preserve me"}
+
+    repository.save_test_generation(run, {"generated_test_cases": [{"id": "UT-1"}]})
+    first_snapshot = run.result["artifact_versions"]["test_generation"][0]
+    repository.save_test_generation(run, {"generated_test_cases": [{"id": "UT-2"}]})
+
+    history = run.result["artifact_versions"]["test_generation"]
+    assert [item["version"] for item in history] == [1, 2]
+    assert history[0] == first_snapshot
+    assert history[0]["artifact"]["generated_test_cases"][0]["id"] == "UT-1"
+    assert history[1]["artifact"]["generated_test_cases"][0]["id"] == "UT-2"
+    assert session.commit.call_count == 2
+    assert session.refresh.call_count == 2
+
+
+def test_repository_atomically_prepares_completed_stage_four_rerun() -> None:
+    session = Mock()
+    repository = CodeUnderstandingRepository(session)
+    run = Mock(spec=CodeUnderstandingRun)
+    run.id = uuid.uuid4()
+    run.result = {
+        "project_summary": "Preserved Stage 3",
+        "api_endpoints": [{"route": "/items"}],
+        "test_generation": {"stale": True},
+        "test_verification": {"stale": True},
+        "quality_evaluation": {"stale": True},
+        "quality_optimization": {"stale": True},
+        "quality_checkpoint": {"stale": True},
+        "runtime_execution_plan": {"stale": True},
     }
+
+    repository.prepare_forced_rerun(run, start_stage="stage_4")
+
+    assert run.result == {
+        "project_summary": "Preserved Stage 3",
+        "api_endpoints": [{"route": "/items"}],
+    }
+    assert run.status == "running"
+    assert run.last_successful_stage == "stage_3"
+    assert run.finished_at is None
     session.commit.assert_called_once_with()
     session.refresh.assert_called_once_with(run)
 

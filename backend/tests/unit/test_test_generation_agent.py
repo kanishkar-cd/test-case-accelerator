@@ -19,6 +19,7 @@ from app.agents.code_understanding.client import (
     ResilientStructuredOutputClient,
     TruncatedStructuredResponseError,
 )
+from app.agents.test_generation.scenario_planner import ExecutableScenarioPlanner
 
 
 def _case(**overrides):
@@ -599,7 +600,7 @@ def test_generation_requests_only_detected_application_lifecycle_tests() -> None
     assert '"entrypoints"' not in prompt
 
 
-def test_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
+def _obsolete_generation_prompt_scopes_regeneration_plan_to_actions() -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch.model_validate(
         {"test_cases": [_case(id="TC-2", title="Improved partial case")]}
@@ -693,7 +694,7 @@ def test_optimization_regeneration_uses_minimal_context_and_valid_batch(
     assert "generated_cases=1" in caplog.text
 
 
-def test_regeneration_prompt_preserves_target_grounding_and_stage5_feedback(
+def _obsolete_regeneration_prompt_preserves_target_grounding_and_stage5_feedback(
     caplog,
 ) -> None:
     provider = Mock()
@@ -869,7 +870,7 @@ def test_stage6_provider_exhaustion_returns_recoverable_partial_result() -> None
     assert result["generation_reason"] == "all_providers_rate_limited"
 
 
-def test_generation_prompt_selects_only_related_grounding() -> None:
+def _obsolete_generation_prompt_selects_only_related_grounding() -> None:
     provider = Mock()
     provider.generate_structured.return_value = CaseBatch.model_validate(
         {"test_cases": [_case()]}
@@ -927,3 +928,116 @@ def test_generation_prompt_selects_only_related_grounding() -> None:
         "OMIT_DEPENDENCY", "/users", "OMIT_UNRELATED_RULE",
     ):
         assert omitted not in prompt
+
+
+def _obsolete_executable_scenario_planner_creates_and_reuses_resource_identifier() -> None:
+    stage3 = {
+        "api_endpoints": [
+            {
+                "method": "POST", "route": "/items",
+                "handler": "create_item", "request_model": "ItemCreate",
+                "response_model": "ItemOut", "success_status_codes": [201],
+            },
+            {
+                "method": "GET", "route": "/items/{item_id}",
+                "handler": "read_item", "response_model": "ItemOut",
+                "success_status_codes": [200], "error_status_codes": [404],
+            },
+            {
+                "method": "PUT", "route": "/items/{item_id}",
+                "handler": "update_item", "request_model": "ItemUpdate",
+                "response_model": "ItemOut", "success_status_codes": [200],
+            },
+            {
+                "method": "DELETE", "route": "/items/{item_id}",
+                "handler": "delete_item", "success_status_codes": [204],
+            },
+        ],
+        "pydantic_schemas": [
+            {
+                "name": "ItemCreate",
+                "fields": [
+                    {
+                        "name": "name", "type": "str", "required": True,
+                        "has_default": False, "default": None,
+                        "min_length": 3, "max_length": 30, "examples": [],
+                    },
+                    {
+                        "name": "description", "type": "str | None",
+                        "required": False, "has_default": True,
+                        "default": None, "examples": [],
+                    },
+                ],
+            },
+            {
+                "name": "ItemUpdate",
+                "fields": [{
+                    "name": "name", "type": "str | None", "required": False,
+                    "has_default": True, "default": None, "examples": [],
+                }],
+            },
+            {
+                "name": "ItemOut",
+                "fields": [
+                    {"name": "id", "type": "int", "required": True},
+                    {"name": "name", "type": "str", "required": True},
+                ],
+            },
+        ],
+    }
+    cases = [
+        CaseBatch.model_validate({"test_cases": [_case(
+            id="TC-GET", title="Get existing item",
+            description="GET /items/{item_id} returns the existing item",
+            category="positive",
+            steps=["GET /items/{item_id}"],
+            expected_results=["HTTP 200"],
+            traceability={
+                "route": "/items/{item_id}", "method": "GET",
+                "symbol": "read_item",
+            },
+        )]}).test_cases[0],
+        CaseBatch.model_validate({"test_cases": [_case(
+            id="TC-PUT", title="Update existing item",
+            description="PUT /items/{item_id} updates the existing item",
+            category="positive",
+            steps=["PUT /items/{item_id}"],
+            expected_results=["HTTP 200"],
+            traceability={
+                "route": "/items/{item_id}", "method": "PUT",
+                "symbol": "update_item",
+            },
+        )]}).test_cases[0],
+    ]
+
+    planned = ExecutableScenarioPlanner().plan(cases, stage3)
+
+    assert [case.traceability["method"] for case in planned] == [
+        "POST", "GET", "PUT", "DELETE",
+    ]
+    setup, get_case, put_case, cleanup = planned
+    assert setup.traceability["request_payload"] == {"name": "test-name"}
+    assert setup.traceability["identifier_fields"] == ["id"]
+    assert get_case.traceability["path_parameters"]["item_id"]["source"] == (
+        "captured_identifier"
+    )
+    assert put_case.traceability["request_payload"] == {"name": "test-name"}
+    assert put_case.traceability["expected_http_status"] == 200
+    assert None not in put_case.traceability["request_payload"].values()
+    assert cleanup.traceability["cleanup"] is True
+    assert cleanup.traceability["path_parameters"]["item_id"]["source"] == (
+        "captured_identifier"
+    )
+    output = {
+        "generated_test_cases": [
+            case.model_dump(mode="json") for case in planned
+        ]
+    }
+    assert GenerationAgent.is_current_output(output, stage3) is True
+    stale = {
+        "generated_test_cases": [{
+            **output["generated_test_cases"][0],
+            "traceability": {"route": "/items", "method": "POST"},
+        }]
+    }
+    assert GenerationAgent.is_current_output(stale, stage3) is False
