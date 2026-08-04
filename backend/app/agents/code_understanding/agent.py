@@ -95,6 +95,7 @@ class ModuleDescription(BaseModel):
     name: str
     file: str
     imports: list[str] = Field(default_factory=list)
+    runtime_resolvable: bool = True
 
 
 class ImportDescription(BaseModel):
@@ -132,6 +133,8 @@ class FunctionDescription(BaseModel):
 
     name: str
     qualified_name: str
+    module: str = ""
+    owner_class: str | None = None
     file: str
     line: int
     end_line: int
@@ -143,6 +146,9 @@ class FunctionDescription(BaseModel):
     exceptions: list[str] = Field(default_factory=list)
     sqlalchemy_model_usage: list[str] = Field(default_factory=list)
     side_effects: list[str] = Field(default_factory=list)
+    target_classification: str = "function"
+    target_priority: str = "normal"
+    runtime_resolvable: bool = True
     security_findings: list[SecurityFindingDescription] = Field(
         default_factory=list
     )
@@ -153,6 +159,7 @@ class ClassDescription(BaseModel):
 
     name: str
     qualified_name: str
+    module: str = ""
     file: str
     line: int
     end_line: int
@@ -163,6 +170,9 @@ class ClassDescription(BaseModel):
     methods: list[str] = Field(default_factory=list)
     sqlalchemy_model_usage: list[str] = Field(default_factory=list)
     constructor_dependencies: list[str] = Field(default_factory=list)
+    target_classification: str = "class"
+    target_priority: str = "normal"
+    runtime_resolvable: bool = True
     security_findings: list[SecurityFindingDescription] = Field(
         default_factory=list
     )
@@ -326,6 +336,16 @@ class TestTargetDescription(BaseModel):
 
     symbol: str
     file: str
+    line: int | None = None
+    end_line: int | None = None
+    qualified_name: str = ""
+    module: str = ""
+    owner_class: str | None = None
+    target_classification: str = "function"
+    target_priority: str = "normal"
+    is_primary: bool = True
+    runtime_resolvable: bool = True
+    delegated_targets: list[str] = Field(default_factory=list)
     behavior: str
     dependencies: list[str] = Field(default_factory=list)
     side_effects: list[str] = Field(default_factory=list)
@@ -810,6 +830,8 @@ class CodeUnderstandingAgent:
                 targets.append(TestTargetDescription(
                     symbol=node.name,
                     file=source.path,
+                    line=node.lineno,
+                    end_line=node.end_lineno or node.lineno,
                     behavior=ast.get_docstring(node) or f"Execute {node.name}",
                     dependencies=calls,
                     side_effects=sorted({
@@ -916,7 +938,7 @@ class CodeUnderstandingAgent:
         result: CodeUnderstandingResult,
         context: CodeUnderstandingContext,
     ) -> list[TestTargetDescription]:
-        facts: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
+        facts: dict[tuple[str, str, int], tuple[list[str], list[str]]] = {}
         for source in context.files:
             if source.language.casefold() != "python" and not source.path.endswith(".py"):
                 continue
@@ -956,12 +978,14 @@ class CodeUnderstandingAgent:
                         edge_cases.append(
                             f"missing key access may raise KeyError: {ast.unparse(node)}"
                         )
-                facts[(source.path, function.name)] = (
+                facts[(source.path, function.name, function.lineno)] = (
                     list(dict.fromkeys(branches)), list(dict.fromkeys(edge_cases))
                 )
         enriched = []
         for target in result.test_targets:
-            branches, edges = facts.get((target.file, target.symbol), ([], []))
+            branches, edges = facts.get(
+                (target.file, target.symbol, target.line or -1), ([], [])
+            )
             enriched.append(target.model_copy(update={
                 "branches": list(dict.fromkeys([*target.branches, *branches])),
                 "edge_cases": list(dict.fromkeys([*target.edge_cases, *edges])),

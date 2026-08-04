@@ -25,6 +25,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
+async function requestBlob(path: string): Promise<Blob> {
+  const response = await fetch(`${API_BASE}${path}`)
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`
+    try { const body = await response.json(); message = typeof body.detail === 'string' ? body.detail : body.detail?.message ?? message } catch { /* empty */ }
+    throw new ApiError(response.status, message)
+  }
+  return response.blob()
+}
+
 const json = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
 export const api = {
@@ -61,4 +71,5 @@ export const api = {
     start_stage: 'test_generation',
     force: true,
   })),
+  exportTestSuite: (projectId: string) => requestBlob(`/projects/${projectId}/exports/test-suite`),
 }

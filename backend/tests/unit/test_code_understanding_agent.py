@@ -534,6 +534,93 @@ def test_stage3a_builds_precise_qualified_runtime_call_graph_and_targets() -> No
     )
 
 
+def test_target_discovery_uses_runtime_modules_and_prefers_business_services() -> None:
+    context = CodeUnderstandingContext(
+        project_id=uuid.uuid4(),
+        dependency_run_id=uuid.uuid4(),
+        files=[
+            SourceFileContext(
+                path="backend/app/services/auth.py",
+                language="python",
+                content=(
+                    "def authenticate_user(username: str) -> bool:\n"
+                    "    return username == 'known'\n"
+                ),
+            ),
+            SourceFileContext(
+                path="backend/app/routes/auth.py",
+                language="python",
+                is_entry_point=True,
+                content=(
+                    "from fastapi import APIRouter\n"
+                    "from app.services.auth import authenticate_user as service_auth\n"
+                    "router = APIRouter()\n"
+                    "@router.post('/login')\n"
+                    "def authenticate_user(username: str):\n"
+                    "    return service_auth(username)\n"
+                ),
+            ),
+        ],
+    )
+
+    result = CodeUnderstandingAgent().analyze(context)
+
+    assert {module.name for module in result.modules} == {
+        "app.routes.auth", "app.services.auth",
+    }
+    functions = {item.qualified_name: item for item in result.functions}
+    assert functions[
+        "app.routes.auth.authenticate_user"
+    ].target_classification == "router_wrapper"
+    assert functions[
+        "app.services.auth.authenticate_user"
+    ].target_classification == "business_service"
+    assert [item.qualified_name for item in result.test_targets] == [
+        "app.services.auth.authenticate_user"
+    ]
+    assert result.test_targets[0].target_priority == "high"
+    assert result.test_targets[0].runtime_resolvable is True
+    assert any(
+        edge.caller == "app.routes.auth.authenticate_user"
+        and edge.callee == "app.services.auth.authenticate_user"
+        for edge in result.call_graph
+    )
+    assert {
+        (edge["source"], edge["target"])
+        for edge in result.repository_behavior.dependency_graph
+    } >= {("app.routes.auth", "app.services.auth")}
+
+
+def test_target_discovery_preserves_same_named_methods_by_owner() -> None:
+    context = CodeUnderstandingContext(
+        project_id=uuid.uuid4(),
+        dependency_run_id=uuid.uuid4(),
+        files=[SourceFileContext(
+            path="services/workers.py",
+            language="python",
+            content=(
+                "class ImportService:\n"
+                "    def run(self):\n"
+                "        return 'imported'\n"
+                "class ExportService:\n"
+                "    def run(self):\n"
+                "        return 'exported'\n"
+            ),
+        )],
+    )
+
+    result = CodeUnderstandingAgent().analyze(context)
+
+    assert {item.qualified_name for item in result.test_targets} == {
+        "services.workers.ExportService.run",
+        "services.workers.ImportService.run",
+    }
+    assert {item.owner_class for item in result.test_targets} == {
+        "services.workers.ExportService",
+        "services.workers.ImportService",
+    }
+
+
 def test_stage3a_extracts_symbols_calls_sqlalchemy_and_security() -> None:
     context = CodeUnderstandingContext(
         project_id=uuid.uuid4(),

@@ -368,8 +368,8 @@ class TestFileBuilder:
                 count=1,
             )
             blocks.append(
-                "@pytest.mark.parametrize('_unit_iteration', [0])\n"
-                f"def {name}(dependency_mock, _unit_iteration):\n"
+                f"def {name}(dependency_mock, monkeypatch):\n"
+                f"    {self._docstring(case, specification)}\n"
                 + "\n".join(f"    {line}" if line else "" for line in code.splitlines())
                 + f"\n    _record({case_id!r}, locals().get('result'))"
             )
@@ -577,6 +577,22 @@ class TestFileBuilder:
                 generated_code=case.generated_code,
             )
         return case.test_case_id, None
+
+    @staticmethod
+    def _docstring(
+        case: TestCase | RuntimeExecutionTarget,
+        specification: UnitTestSpecification,
+    ) -> str:
+        purpose = (
+            case.title
+            if isinstance(case, TestCase)
+            else str(
+                case.traceability.get("test_title")
+                or f"Validate {specification.symbol} in isolation"
+            )
+        )
+        purpose = purpose.replace('"""', "'''").strip().rstrip(".")
+        return f'"""{purpose}."""'
 
     @staticmethod
     def _not_executable(case_id: str) -> dict[str, Any]:

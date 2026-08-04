@@ -131,6 +131,11 @@ class OpenAPIMetadataService:
     def _complete_target(
         self, target: RuntimeExecutionTarget, document: dict[str, Any]
     ) -> RuntimeExecutionTarget:
+        if (
+            target.classification is not None
+            and target.classification != RuntimeTestClassification.HTTP
+        ):
+            return target.model_copy(deep=True)
         updated = target.model_copy(deep=True)
         updated.classification = RuntimeTestClassification.HTTP
 

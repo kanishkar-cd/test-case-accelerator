@@ -25,8 +25,12 @@ export interface DependencyRun extends DependencyResponse {
   analysis?: Record<string, unknown>
 }
 export interface SecurityFinding {
-  id: string; rule_id: string; severity: string; cwe: string[]; owasp: string[]
-  file: string; line: number; message: string; metadata: Record<string, unknown>
+    id: string; rule_id: string; severity: string; cwe: string[]; owasp: string[]
+    file: string; line: number; start_line: number; end_line: number
+    confidence?: string | null; category?: string | null; code_snippet?: string | null
+    message: string; recommendation?: string | null; references: string[]
+    duplicate_count: number
+  metadata: Record<string, unknown>
 }
 export interface SecurityScanDiagnostic {
   level: string; category: string; type: string; message: string; path: string | null
@@ -41,7 +45,9 @@ export interface SecurityScan {
     diagnostics: SecurityScanDiagnostic[]; engine: string; engine_version?: string | null
     duration_ms?: number | null
     rules_executed?: number | null
-    raw_semgrep_json?: Record<string, unknown> | null
+      raw_semgrep_json?: Record<string, unknown> | null
+      security_score?: number | null
+      security_context?: Record<string, unknown>
   } | null
   error_message: string | null; retry_count: number
   created_at: string; started_at: string | null; finished_at: string | null

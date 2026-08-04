@@ -31,6 +31,8 @@ class SecurityScanSummary(BaseModel):
     duration_ms: int | None = None
     rules_executed: int | None = None
     raw_semgrep_json: dict | None = None
+    security_score: int | None = None
+    security_context: dict = Field(default_factory=dict)
 
 
 class SecurityFindingResponse(BaseModel):
@@ -43,7 +45,15 @@ class SecurityFindingResponse(BaseModel):
     owasp: list[str]
     file: str
     line: int
+    start_line: int
+    end_line: int
+    confidence: str | None = None
+    category: str | None = None
+    code_snippet: str | None = None
     message: str
+    recommendation: str | None = None
+    references: list[str] = Field(default_factory=list)
+    duplicate_count: int = 1
     metadata: dict = Field(validation_alias="semgrep_metadata")
 
 

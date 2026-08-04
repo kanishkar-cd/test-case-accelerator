@@ -137,9 +137,10 @@ class RuntimeValidationService:
                     expected_endpoints=expected_endpoints,
                     timeout_seconds=min(timeout_seconds, 30),
                 ) as lease:
+                    sut_url = getattr(lease, "base_url", SUT_BASE_URL)
                     completed, error = self._openapi.complete(
                         http_targets,
-                        base_url=SUT_BASE_URL,
+                        base_url=sut_url,
                         timeout_seconds=min(timeout_seconds, 15),
                         document=lease.document,
                     )
@@ -154,7 +155,7 @@ class RuntimeValidationService:
                     outcome = self._execution.execute(
                         source_directory=source_directory,
                         test_cases=executable_tests,
-                        base_url=SUT_BASE_URL,
+                        base_url=sut_url,
                         timeout_seconds=timeout_seconds,
                         preparation_failures=failures,
                     )

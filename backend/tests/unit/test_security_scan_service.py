@@ -46,18 +46,16 @@ def test_security_scan_persists_normalized_semgrep_json_findings() -> None:
     runner.scan.assert_called_once_with(Path("/tmp/project/source").resolve())
     findings = repository.complete.call_args.args[1]
     summary = repository.complete.call_args.args[2]
-    assert findings[0] == {
-        "rule_id": "python.lang.security.audit.eval-detected",
-        "severity": "ERROR",
-        "cwe": ["CWE-95"],
-        "owasp": ["A03:2021"],
-        "file": "app.py",
-        "line": 12,
-        "message": "Avoid eval",
-        "metadata": {"cwe": ["CWE-95"], "owasp": ["A03:2021"]},
-    }
+    assert findings[0]["rule_id"] == "python.lang.security.audit.eval-detected"
+    assert findings[0]["severity"] == "HIGH"
+    assert findings[0]["cwe"] == ["CWE-95"]
+    assert findings[0]["owasp"] == ["A03:2021"]
+    assert findings[0]["file"] == "app.py"
+    assert findings[0]["line"] == 12
+    assert findings[0]["metadata"]["_testforge_end_line"] == 12
     assert summary["total_findings"] == 1
-    assert summary["by_severity"] == {"ERROR": 1}
+    assert summary["by_severity"] == {"HIGH": 1}
+    assert summary["security_score"] == 85
     assert isinstance(summary["duration_ms"], int)
     assert summary["rules_executed"] is None
 
@@ -94,6 +92,55 @@ def test_security_finding_preserves_native_semgrep_remediation(tmp_path) -> None
         "Read the JWT secret from an environment variable."
     )
     assert payload["results"][0]["extra"]["metadata"] == {"technology": ["jwt"]}
+
+
+def test_security_findings_are_normalized_enriched_and_deduplicated(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "auth.py").write_text(
+        "import os\nJWT_SECRET = 'unsafe'\nprint(JWT_SECRET)\n",
+        encoding="utf-8",
+    )
+    result = {
+        "check_id": "python.jwt.hardcoded-secret",
+        "path": "auth.py",
+        "start": {"line": 2},
+        "end": {"line": 2},
+        "extra": {
+            "severity": "ERROR",
+            "message": "Hardcoded JWT secret",
+            "metadata": {
+                "confidence": "HIGH",
+                "category": "security",
+                "cwe": "CWE-798",
+                "owasp": "A07:2021",
+                "references": ["https://example.test/rule"],
+            },
+        },
+    }
+
+    findings = SecurityScanService(Mock(), Mock(), Mock(), Mock())._findings(
+        {"results": [result, dict(result)]}, source
+    )
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["severity"] == "HIGH"
+    assert finding["metadata"]["_testforge_confidence"] == "HIGH"
+    assert finding["metadata"]["_testforge_category"] == "security"
+    assert finding["metadata"]["_testforge_end_line"] == 2
+    assert "2: JWT_SECRET = 'unsafe'" in finding["metadata"][
+        "_testforge_code_snippet"
+    ]
+    assert finding["metadata"]["_testforge_recommendation"].startswith(
+        "Move the JWT secret"
+    )
+    assert finding["metadata"]["_testforge_references"] == [
+        "https://example.test/rule"
+    ]
+    assert finding["metadata"]["_testforge_duplicate_count"] == 2
 
 
 def test_semgrep_runner_rejects_non_json_output(monkeypatch) -> None:
@@ -581,13 +628,14 @@ def test_real_semgrep_json_matches_findings_counts_and_exclusions() -> None:
     assert len(payload["paths"]["scanned"]) == 3
     assert summary["files_scanned"] == 3
     assert summary["total_findings"] == 1
-    assert summary["by_severity"] == {"ERROR": 1}
+    assert summary["by_severity"] == {"HIGH": 1}
     assert summary["errors"] == 0
     assert summary["skipped_by_reason"]["cli_exclude_flags_match"] == 4
     assert findings[0]["rule_id"].endswith("audit.python.eval")
     assert findings[0]["file"] == "nested/vulnerable.py"
     assert findings[0]["line"] == 2
-    assert findings[0]["severity"] == "ERROR"
+    assert findings[0]["severity"] == "HIGH"
+    assert findings[0]["metadata"]["_testforge_code_snippet"]
     assert findings[0]["cwe"] == ["CWE-95"]
     assert findings[0]["owasp"] == ["A03:2021"]
 

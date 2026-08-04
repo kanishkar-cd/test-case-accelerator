@@ -26,6 +26,20 @@ logger = logging.getLogger(__name__)
 SUT_BASE_URL = "http://127.0.0.1:8001"
 
 
+def find_available_port(preferred_port: int = 8001) -> int:
+    """Return an available local TCP port, preferring preferred_port if free."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", preferred_port))
+            return preferred_port
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 class SUTBackendStartupError(RuntimeError):
     """Raised when the uploaded backend cannot be safely made available."""
 
@@ -76,6 +90,8 @@ class SUTBackendLease:
         command: list[str] | None = None,
         entry_point: ASGIEntryPoint | None = None,
         runtime_environment: _RuntimeEnvironment | None = None,
+        port: int = 8001,
+        base_url: str = "http://127.0.0.1:8001",
     ) -> None:
         self.document = document
         self.process = process
@@ -86,6 +102,8 @@ class SUTBackendLease:
         self.command = command or []
         self.entry_point = entry_point
         self.runtime_environment = runtime_environment
+        self.port = port
+        self.base_url = base_url
         self._closed = False
 
     @property
@@ -156,6 +174,7 @@ class SUTBackendManager:
         *,
         expected_endpoints: list[dict[str, Any]],
         timeout_seconds: int = 30,
+        port: int | None = None,
     ) -> SUTBackendLease:
         source_directory = source_directory.resolve()
         if not source_directory.is_dir():
@@ -163,24 +182,22 @@ class SUTBackendManager:
                 f"Uploaded project source directory does not exist: "
                 f"{source_directory}"
             )
+        allocated_port = port or find_available_port()
+        target_base_url = f"http://127.0.0.1:{allocated_port}"
         existing, _ = self._openapi.load_document(
-            base_url=SUT_BASE_URL, timeout_seconds=1
+            base_url=target_base_url, timeout_seconds=1
         )
         if existing is not None:
             if self._matches_project(
                 existing, expected_endpoints, require_exact=True
             ):
-                return SUTBackendLease(existing)
+                return SUTBackendLease(
+                    existing, port=allocated_port, base_url=target_base_url
+                )
             raise SUTBackendStartupError(
-                "Port 8001 is already in use by a different application. "
+                f"Port {allocated_port} is already in use by a different application. "
                 "Its OpenAPI document does not match the uploaded project; "
                 "the existing process was not modified."
-            )
-        if self._port_probe():
-            raise SUTBackendStartupError(
-                "Port 8001 is already occupied by a process that does not "
-                "provide a reachable OpenAPI document for the uploaded "
-                "project. The existing process was not modified."
             )
 
         runtime_environment = self._prepare_runtime_environment(source_directory)
@@ -207,7 +224,7 @@ class SUTBackendManager:
             "--host",
             "127.0.0.1",
             "--port",
-            "8001",
+            str(allocated_port),
         ]
         output: deque[str] = deque(maxlen=400)
         output_activity = threading.Event()
@@ -245,13 +262,15 @@ class SUTBackendManager:
             command=command,
             entry_point=entry,
             runtime_environment=runtime_environment,
+            port=allocated_port,
+            base_url=target_base_url,
         )
         wait_seconds = min(max(1, timeout_seconds), 30)
         deadline = self._clock() + wait_seconds
         try:
             while self._clock() < deadline:
                 document, _ = self._openapi.load_document(
-                    base_url=SUT_BASE_URL, timeout_seconds=1
+                    base_url=target_base_url, timeout_seconds=1
                 )
                 if document is not None:
                     if not self._matches_project(

@@ -3,12 +3,17 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, Enum, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
+
+if TYPE_CHECKING:
+    from app.database.models.dependency import DependencyRun
+    from app.database.models.security_scan import SecurityScanRun
 
 
 class ProjectStatus(StrEnum):
@@ -56,11 +61,11 @@ class Project(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
-    dependency_runs: Mapped[list["DependencyRun"]] = relationship(
+    dependency_runs: Mapped[list[DependencyRun]] = relationship(
         back_populates="project",
         cascade="all, delete-orphan",
     )
-    security_scan_runs: Mapped[list["SecurityScanRun"]] = relationship(
+    security_scan_runs: Mapped[list[SecurityScanRun]] = relationship(
         back_populates="project",
         cascade="all, delete-orphan",
     )

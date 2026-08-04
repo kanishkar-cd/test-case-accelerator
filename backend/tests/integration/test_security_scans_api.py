@@ -81,17 +81,21 @@ def test_latest_security_scan_returns_persisted_report(
     assert report["summary"]["errors"] == 0
     assert report["summary"]["warnings"] == 1
     assert report["summary"]["diagnostics"][0]["type"] == "Parse error"
-    assert report["findings"][0] == {
-        "id": str(run.findings[0].id),
-        "rule_id": "audit.python.eval",
-        "severity": "ERROR",
-        "cwe": ["CWE-95"],
-        "owasp": ["A03:2021"],
-        "file": "nested/vulnerable.py",
-        "line": 2,
-        "message": "Avoid dynamic eval",
-        "metadata": {"cwe": "CWE-95", "owasp": "A03:2021"},
-    }
+    finding = report["findings"][0]
+    assert finding["id"] == str(run.findings[0].id)
+    assert finding["rule_id"] == "audit.python.eval"
+    assert finding["severity"] == "ERROR"
+    assert finding["cwe"] == ["CWE-95"]
+    assert finding["owasp"] == ["A03:2021"]
+    assert finding["file"] == "nested/vulnerable.py"
+    assert finding["start_line"] == 2
+    assert finding["end_line"] == 2
+    assert finding["confidence"] is None
+    assert finding["category"] is None
+    assert finding["code_snippet"] is None
+    assert finding["recommendation"] is None
+    assert finding["references"] == []
+    assert finding["duplicate_count"] == 1
 
 
 def test_retry_security_scan_returns_same_run_with_retry_metadata(

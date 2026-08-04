@@ -3,8 +3,8 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { useAppState } from '../state/app-state'
 
 const stages = [
-  ['Upload', '/projects'], ['Security Scan', '/security-report'], ['Dependency', '/pipeline/dependencies'], ['Understanding', '/pipeline/understanding'],
-  ['Generation', '/pipeline/generation'], ['Verification', '/pipeline/verification'], ['Coverage', '/pipeline/quality'], ['Runtime Validation', '/runtime-validation'],
+  ['Project', '/projects'], ['Security Analysis', '/security-report'], ['Repository Analysis', '/pipeline/dependencies'], ['Test Targets', '/pipeline/understanding'],
+  ['Unit Tests', '/pipeline/generation'], ['AI Verification', '/pipeline/verification'], ['Quality', '/pipeline/quality'], ['Runtime Validation', '/runtime-validation'],
 ] as const
 
 export function PipelineStepper() {

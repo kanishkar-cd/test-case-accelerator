@@ -511,6 +511,7 @@ class SecurityScanService:
                 metadata["_testforge_native_remediation"] = str(
                     native_remediation
                 )
+            end = result.get("end") if isinstance(result.get("end"), dict) else {}
             raw_path = Path(result_path)
             resolved_path = (
                 raw_path.resolve()
@@ -523,19 +524,103 @@ class SecurityScanService:
                 raise SecurityScanError(
                     "Semgrep finding path is outside the project source"
                 ) from error
+            start_line = start["line"]
+            end_line = end.get("line") if isinstance(end.get("line"), int) else start_line
+            try:
+                source_lines = resolved_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                snippet_start = max(1, start_line - 2)
+                snippet_end = min(len(source_lines), end_line + 2)
+                code_snippet = "\n".join(
+                    f"{line_number}: {source_lines[line_number - 1]}"
+                    for line_number in range(snippet_start, snippet_end + 1)
+                ) or None
+            except OSError:
+                code_snippet = None
+            message = str(extra.get("message", ""))
+            recommendation = self._recommendation(
+                rule_id, message, metadata, native_remediation
+            )
+            metadata.update(
+                {
+                    "_testforge_confidence": self._optional_text(
+                        metadata.get("confidence")
+                    ),
+                    "_testforge_category": self._optional_text(
+                        metadata.get("category")
+                    ),
+                    "_testforge_end_line": end_line,
+                    "_testforge_code_snippet": code_snippet,
+                    "_testforge_recommendation": recommendation,
+                    "_testforge_references": self._values(
+                        metadata.get("references") or metadata.get("reference")
+                    ),
+                    "_testforge_duplicate_count": 1,
+                }
+            )
+            raw_severity = str(extra.get("severity", "UNKNOWN")).upper()
             findings.append(
                 {
                     "rule_id": rule_id,
-                    "severity": str(extra.get("severity", "UNKNOWN")).upper(),
+                    "severity": {
+                        "ERROR": "HIGH",
+                        "WARNING": "MEDIUM",
+                        "INFO": "LOW",
+                    }.get(raw_severity, raw_severity),
                     "cwe": self._values(metadata.get("cwe")),
                     "owasp": self._values(metadata.get("owasp")),
                     "file": file.replace("\\", "/"),
-                    "line": start["line"],
-                    "message": str(extra.get("message", "")),
+                    "line": start_line,
+                    "message": message,
                     "metadata": metadata,
                 }
             )
-        return findings
+        unique: dict[tuple[object, ...], dict] = {}
+        for finding in findings:
+            key = (
+                finding["rule_id"], finding["file"], finding["line"],
+                finding["metadata"].get("_testforge_end_line"),
+                finding["message"],
+            )
+            if key in unique:
+                unique[key]["metadata"]["_testforge_duplicate_count"] += 1
+            else:
+                unique[key] = finding
+        return sorted(
+            unique.values(),
+            key=lambda item: (item["file"], item["line"], item["rule_id"]),
+        )
+
+    @staticmethod
+    def _optional_text(value: object) -> str | None:
+        if isinstance(value, list):
+            value = value[0] if value else None
+        return str(value).strip() if value is not None and str(value).strip() else None
+
+    @classmethod
+    def _recommendation(
+        cls, rule_id: str, message: str, metadata: dict, native: object
+    ) -> str | None:
+        for value in (
+            native,
+            metadata.get("recommendation"),
+            metadata.get("remediation"),
+            metadata.get("fix"),
+        ):
+            text = cls._optional_text(value)
+            if text:
+                return text
+        consider = message.lower().find("consider ")
+        if consider >= 0:
+            return message[consider:].strip()
+        combined = f"{rule_id} {message}".lower()
+        if "jwt" in combined and ("hardcod" in combined or "secret" in combined):
+            return (
+                "Move the JWT secret into environment variables or another secure "
+                "secret-management mechanism instead of hardcoding credentials."
+            )
+        return None
 
     @staticmethod
     def _summary(
@@ -636,9 +721,63 @@ class SecurityScanService:
                     rules_executed = rules
                 elif isinstance(rules, (list, dict)):
                     rules_executed = len(rules)
+        severity_counts = Counter(item["severity"] for item in findings)
+        security_score = max(
+            0,
+            100
+            - severity_counts["CRITICAL"] * 25
+            - (severity_counts["HIGH"] + severity_counts["ERROR"]) * 15
+            - (severity_counts["MEDIUM"] + severity_counts["WARNING"]) * 7
+            - (severity_counts["LOW"] + severity_counts["INFO"]) * 2,
+        )
+        searchable = [
+            {
+                "file": item.get("file"),
+                "rule_id": item.get("rule_id"),
+                "line": item.get("line"),
+                "category": (item.get("metadata") or {}).get(
+                    "_testforge_category"
+                ),
+                "function": (item.get("metadata") or {}).get("function"),
+            }
+            for item in findings
+            if item.get("file") and item.get("rule_id") and item.get("line")
+        ]
+        facet_terms = {
+            "authentication_code": ("auth", "oauth", "login", "credential"),
+            "jwt_usage": ("jwt", "json web token"),
+            "password_handling": ("password", "passwd", "bcrypt", "argon"),
+            "secret_usage": ("secret", "private key", "api key", "credential"),
+            "file_upload_handlers": ("upload", "multipart", "filename"),
+            "database_access": ("sql", "database", "query", "orm"),
+            "external_http_requests": ("http", "request", "url", "ssrf"),
+        }
+        facets: dict[str, list[dict]] = {name: [] for name in facet_terms}
+        for finding, location in zip(findings, searchable, strict=False):
+            metadata = finding.get("metadata") or {}
+            haystack = " ".join(
+                str(value)
+                for value in (
+                    finding.get("rule_id"), finding.get("message"),
+                    finding.get("file"), metadata.get("technology"),
+                    metadata.get("category"),
+                )
+                if value is not None
+            ).lower()
+            for facet, terms in facet_terms.items():
+                if any(term in haystack for term in terms):
+                    facets[facet].append(location)
         return {
             "total_findings": len(findings),
-            "by_severity": dict(Counter(item["severity"] for item in findings)),
+            "by_severity": dict(severity_counts),
+            "security_score": security_score,
+            "security_context": {
+                "vulnerable_files": sorted(
+                    {item["file"] for item in searchable}
+                ),
+                "vulnerable_locations": searchable,
+                **facets,
+            },
             "files_scanned": len(scanned_files),
             "errors": scanner_errors,
             "warnings": category_counts["warning"],

@@ -172,6 +172,20 @@ def optimize_test_quality(
     )
 
 
+
+
+
+def _safe_model_parse(model_cls: type[ResultT], data: object) -> ResultT | None:
+    if data is None:
+        return None
+    try:
+        if isinstance(data, model_cls):
+            return data
+        return model_cls.model_validate(data)
+    except Exception:
+        return None
+
+
 @router.get(
     "/projects/{project_id}/pipeline-state",
     response_model=PipelineStateResponse,
@@ -199,7 +213,7 @@ def get_latest_pipeline_state(
                 status=dependency_run.status,
                 files=[
                     FileMetadata.model_validate(file, from_attributes=True)
-                    for file in dependency_run.files
+                    for file in (dependency_run.files or [])
                 ],
             )
             if dependency_run is not None
@@ -210,21 +224,17 @@ def get_latest_pipeline_state(
             if understanding_run is not None
             else None
         ),
-        generation=(
-            TestGenerationResponse.model_validate(state["test_generation"])
-            if state["test_generation"] is not None else None
+        generation=_safe_model_parse(
+            TestGenerationResponse, state.get("test_generation")
         ),
-        verification=(
-            TestVerificationResponse.model_validate(state["test_verification"])
-            if state["test_verification"] is not None else None
+        verification=_safe_model_parse(
+            TestVerificationResponse, state.get("test_verification")
         ),
-        quality=(
-            QualityLoopResult.model_validate(state["quality_optimization"])
-            if state["quality_optimization"] is not None else None
+        quality=_safe_model_parse(
+            QualityLoopResult, state.get("quality_optimization")
         ),
-        runtime_preparation=(
-            RuntimeExecutionPlan.model_validate(state["runtime_execution_plan"])
-            if state.get("runtime_execution_plan") is not None else None
+        runtime_preparation=_safe_model_parse(
+            RuntimeExecutionPlan, state.get("runtime_execution_plan")
         ),
         failed_stage=retry_metadata["failed_stage"],
         failure_reason=retry_metadata["failure_reason"],
@@ -248,14 +258,10 @@ def get_latest_code_understanding_run(
 ) -> CodeUnderstandingResponse:
     run = _execute(lambda: service.get_latest_run(project_id))
     if run is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Code-understanding run not found")
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Code-understanding run not found"
+        )
     return _run_response(run)
-
-
-@router.get(
-    "/projects/{project_id}/generated-test-cases/latest",
-    response_model=TestGenerationResponse,
-)
 def get_latest_generated_test_cases(
     project_id: uuid.UUID,
     service: CodeUnderstandingServiceDependency,

@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, status
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.dependencies.security_scan import SecurityScanServiceDependency
-from app.schemas.security_scan import SecurityScanResponse
+from app.schemas.security_scan import SecurityFindingResponse, SecurityScanResponse
 from app.services.security_scan import (
     SecurityScanError,
     SecurityScanRetryError,
@@ -24,6 +24,28 @@ def _progress(status_value: str) -> int:
 
 
 def _response(run) -> SecurityScanResponse:
+    findings = []
+    for finding in run.findings:
+        metadata = finding.semgrep_metadata or {}
+        findings.append(SecurityFindingResponse(
+            id=finding.id,
+            rule_id=finding.rule_id,
+            severity=finding.severity,
+            cwe=finding.cwe,
+            owasp=finding.owasp,
+            file=finding.file,
+            line=finding.line,
+            start_line=finding.line,
+            end_line=metadata.get("_testforge_end_line", finding.line),
+            confidence=metadata.get("_testforge_confidence"),
+            category=metadata.get("_testforge_category"),
+            code_snippet=metadata.get("_testforge_code_snippet"),
+            message=finding.message,
+            recommendation=metadata.get("_testforge_recommendation"),
+            references=metadata.get("_testforge_references", []),
+            duplicate_count=metadata.get("_testforge_duplicate_count", 1),
+            semgrep_metadata=metadata,
+        ))
     return SecurityScanResponse(
         run_id=run.id,
         project_id=run.project_id,
@@ -35,7 +57,7 @@ def _response(run) -> SecurityScanResponse:
         created_at=run.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
-        findings=run.findings,
+        findings=findings,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import keyword
 from pathlib import PurePosixPath
 
 from app.agents.code_understanding.agent import (
@@ -77,6 +78,7 @@ class PythonStaticAnalyzer:
 
     def analyze(self, context: CodeUnderstandingContext) -> CodeUnderstandingResult:
         parsed = CodeUnderstandingAgent._parsed_sources(context)
+        module_names = self._module_names(parsed)
         findings = [
             SecurityFindingDescription.model_validate(item)
             for item in context.security_findings
@@ -89,13 +91,14 @@ class PythonStaticAnalyzer:
         call_graph: list[CallGraphEdge] = []
 
         for source, tree in parsed:
-            module = self._module_name(source.path)
+            module = module_names[source.path]
             file_imports = self._imports(source.path, tree)
             imports.extend(file_imports)
             modules.append(ModuleDescription(
                 name=module,
                 file=source.path,
-                imports=sorted({item.module for item in file_imports}),
+                imports=self._module_dependencies(tree, module, source.path),
+                runtime_resolvable=self._runtime_resolvable(module),
             ))
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
@@ -112,6 +115,7 @@ class PythonStaticAnalyzer:
                     classes.append(ClassDescription(
                         name=node.name,
                         qualified_name=qualified,
+                        module=module,
                         file=source.path,
                         line=node.lineno,
                         end_line=node.end_lineno or node.lineno,
@@ -124,6 +128,11 @@ class PythonStaticAnalyzer:
                         methods=[item.name for item in methods],
                         sqlalchemy_model_usage=usage,
                         constructor_dependencies=self._constructor_dependencies(methods),
+                        target_classification=self._class_classification(
+                            source.path, node
+                        ),
+                        target_priority=self._class_priority(source.path, node),
+                        runtime_resolvable=self._runtime_resolvable(qualified),
                         security_findings=related,
                     ))
                     symbols.append(self._symbol(
@@ -153,7 +162,7 @@ class PythonStaticAnalyzer:
                     ))
                     call_graph.extend(self._calls(node, qualified, source.path))
 
-        call_graph = self._build_call_graph(parsed)
+        call_graph = self._build_call_graph(parsed, module_names)
         calls_by_caller: dict[str, list[str]] = {}
         for edge in call_graph:
             calls_by_caller.setdefault(edge.caller, []).append(edge.callee)
@@ -166,6 +175,7 @@ class PythonStaticAnalyzer:
             for item in functions
         ]
         endpoints = self._endpoints(parsed, functions, classes, findings)
+        functions = self._classify_functions(functions, endpoints, call_graph)
         data_models = []
         for item in classes:
             model_node = self._class_node(parsed, item.file, item.name)
@@ -194,16 +204,29 @@ class PythonStaticAnalyzer:
             ),
             context,
         )
-        function_lookup = {(item.file, item.name): item for item in functions}
+        function_lookup = {
+            (item.file, item.name, item.line): item for item in functions
+        }
         targets = [
             item.model_copy(update={
+                "qualified_name": function_lookup[(item.file, item.symbol, item.line)].qualified_name,
+                "module": function_lookup[(item.file, item.symbol, item.line)].module,
+                "owner_class": function_lookup[(item.file, item.symbol, item.line)].owner_class,
+                "target_classification": function_lookup[(item.file, item.symbol, item.line)].target_classification,
+                "target_priority": function_lookup[(item.file, item.symbol, item.line)].target_priority,
+                "is_primary": function_lookup[(item.file, item.symbol, item.line)].target_classification != "router_wrapper",
+                "runtime_resolvable": function_lookup[(item.file, item.symbol, item.line)].runtime_resolvable,
+                "delegated_targets": self._delegated_targets(
+                    function_lookup[(item.file, item.symbol, item.line)], call_graph, functions
+                ),
                 "security_findings": (
-                    function_lookup[(item.file, item.symbol)].security_findings
-                    if (item.file, item.symbol) in function_lookup else []
+                    function_lookup[(item.file, item.symbol, item.line)].security_findings
                 )
             })
             for item in targets
+            if (item.file, item.symbol, item.line) in function_lookup
         ]
+        targets = self._authoritative_targets(targets)
         entrypoints = self._entrypoints(context, endpoints)
         components = [
             ArchitectureComponent(
@@ -322,6 +345,210 @@ class PythonStaticAnalyzer:
             parts.pop()
         return ".".join(parts)
 
+    @classmethod
+    def _module_names(cls, parsed) -> dict[str, str]:
+        """Infer the import root and map each source path to its real module."""
+        paths = {
+            source.path: list(PurePosixPath(source.path).with_suffix("").parts)
+            for source, _ in parsed
+        }
+        candidates: set[tuple[str, ...]] = {()}
+        for source, _ in parsed:
+            parts = list(PurePosixPath(source.path).parts)
+            candidates.update(tuple(parts[:index]) for index in range(len(parts)))
+
+        absolute_imports = []
+        for _, tree in parsed:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    absolute_imports.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    absolute_imports.append(node.module)
+
+        def modules_for(root: tuple[str, ...]) -> set[str]:
+            result = set()
+            for parts in paths.values():
+                if tuple(parts[:len(root)]) != root:
+                    continue
+                relative = parts[len(root):]
+                if relative and relative[-1] == "__init__":
+                    relative = relative[:-1]
+                if relative:
+                    result.add(".".join(relative))
+            return result
+
+        def score(root: tuple[str, ...]) -> tuple[int, int, int]:
+            modules = modules_for(root)
+            resolved = sum(
+                any(module == imported or module.startswith(f"{imported}.")
+                    for module in modules)
+                for imported in absolute_imports
+            )
+            entrypoint_bonus = sum(
+                1 for source, _ in parsed
+                if source.is_entry_point
+                and tuple(PurePosixPath(source.path).parts[:-1]) == root
+            )
+            return resolved, entrypoint_bonus, -len(root)
+
+        root = max(candidates, key=score, default=())
+        result = {}
+        for path, parts in paths.items():
+            relative = parts[len(root):] if tuple(parts[:len(root)]) == root else parts
+            if relative and relative[-1] == "__init__":
+                relative = relative[:-1]
+            result[path] = ".".join(relative)
+        return result
+
+    @staticmethod
+    def _runtime_resolvable(qualified_name: str) -> bool:
+        return bool(qualified_name) and all(
+            part.isidentifier() and not keyword.iskeyword(part)
+            for part in qualified_name.split(".")
+        )
+
+    @classmethod
+    def _module_dependencies(
+        cls, tree: ast.Module, module: str, file: str
+    ) -> list[str]:
+        package = module if file.replace("\\", "/").endswith(
+            "/__init__.py"
+        ) else module.rsplit(".", 1)[0] if "." in module else ""
+        dependencies = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                dependencies.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported = node.module or ""
+                if node.level:
+                    parts = package.split(".") if package else []
+                    parts = parts[:max(0, len(parts) - node.level + 1)]
+                    imported = ".".join(filter(None, [*parts, imported]))
+                if imported:
+                    dependencies.add(imported)
+        return sorted(dependencies)
+
+    @staticmethod
+    def _class_classification(file: str, node: ast.ClassDef) -> str:
+        path = file.casefold().replace("\\", "/")
+        name = node.name.casefold()
+        if "/repositories/" in f"/{path}" or name.endswith("repository"):
+            return "repository"
+        if "/services/" in f"/{path}" or name.endswith("service"):
+            return "business_service"
+        return "class"
+
+    @classmethod
+    def _class_priority(cls, file: str, node: ast.ClassDef) -> str:
+        return (
+            "high"
+            if cls._class_classification(file, node)
+            in {"business_service", "repository"}
+            else "normal"
+        )
+
+    @classmethod
+    def _classify_functions(
+        cls,
+        functions: list[FunctionDescription],
+        endpoints: list[ApiEndpointDescription],
+        call_graph: list[CallGraphEdge],
+    ) -> list[FunctionDescription]:
+        endpoint_symbols = {
+            (item.file, item.handler) for item in endpoints if item.handler
+        }
+        known = {item.qualified_name: item for item in functions}
+        callees = {
+            item.qualified_name: [
+                edge.callee for edge in call_graph
+                if edge.caller == item.qualified_name and edge.callee in known
+            ]
+            for item in functions
+        }
+
+        def base_classification(item: FunctionDescription) -> str:
+            path = f"/{item.file.casefold().replace(chr(92), '/')}/"
+            owner = (item.owner_class or "").casefold()
+            if "/tests/" in path or PurePosixPath(item.file).name.startswith(
+                "test_"
+            ):
+                return "test_code"
+            if "/repositories/" in path or owner.endswith("repository"):
+                return "repository"
+            if "/services/" in path or owner.endswith("service"):
+                return "business_service"
+            if "/dependencies/" in path or item.name.startswith("get_"):
+                return "dependency_provider"
+            if any(part in path for part in ("/utils/", "/utilities/", "/helpers/")):
+                return "utility"
+            return "method" if item.owner_class else "function"
+
+        initial = {
+            item.qualified_name: base_classification(item) for item in functions
+        }
+        result = []
+        for item in functions:
+            classification = initial[item.qualified_name]
+            if (item.file, item.name) in endpoint_symbols:
+                delegates = callees[item.qualified_name]
+                classification = (
+                    "router_wrapper"
+                    if any(
+                        initial[target] in {
+                            "business_service", "repository", "utility"
+                        }
+                        for target in delegates
+                    )
+                    else "endpoint_handler"
+                )
+            priority = (
+                "high"
+                if classification in {"business_service", "repository"}
+                else "low"
+                if classification in {"router_wrapper", "dependency_provider"}
+                else "normal"
+            )
+            result.append(item.model_copy(update={
+                "target_classification": classification,
+                "target_priority": priority,
+                "runtime_resolvable": cls._runtime_resolvable(
+                    item.qualified_name
+                ),
+            }))
+        return result
+
+    @staticmethod
+    def _delegated_targets(
+        function: FunctionDescription,
+        call_graph: list[CallGraphEdge],
+        functions: list[FunctionDescription],
+    ) -> list[str]:
+        known = {item.qualified_name for item in functions}
+        return sorted({
+            edge.callee for edge in call_graph
+            if edge.caller == function.qualified_name and edge.callee in known
+        })
+
+    @staticmethod
+    def _authoritative_targets(
+        targets: list,
+    ) -> list:
+        """Keep unique, importable runtime targets and suppress delegating routes."""
+        unique = {}
+        for target in targets:
+            if not target.runtime_resolvable or target.target_classification == "test_code":
+                continue
+            if target.target_classification == "router_wrapper" and target.delegated_targets:
+                continue
+            unique.setdefault(target.qualified_name, target)
+        priority = {"high": 0, "normal": 1, "low": 2}
+        return sorted(
+            unique.values(),
+            key=lambda item: (
+                priority.get(item.target_priority, 3), item.qualified_name
+            ),
+        )
+
     @staticmethod
     def _imports(file: str, tree: ast.Module) -> list[ImportDescription]:
         result = []
@@ -370,6 +597,8 @@ class PythonStaticAnalyzer:
         return FunctionDescription(
             name=node.name,
             qualified_name=qualified,
+            module=qualified.rsplit(".", 2)[0] if parent else qualified.rsplit(".", 1)[0],
+            owner_class=parent,
             file=file,
             line=node.lineno,
             end_line=node.end_lineno or node.lineno,
@@ -457,17 +686,19 @@ class PythonStaticAnalyzer:
 
     @classmethod
     def _build_call_graph(
-        cls, parsed
+        cls, parsed, module_names: dict[str, str]
     ) -> list[CallGraphEdge]:
         edges = []
         for source, tree in parsed:
-            module = cls._module_name(source.path)
+            module = module_names[source.path]
             local_symbols = {
                 node.name: f"{module}.{node.name}"
                 for node in tree.body
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             }
-            bindings = cls._import_bindings(source.path, tree)
+            bindings = cls._import_bindings(
+                source.path, tree, module=module
+            )
 
             def add_calls(
                 statements: list[ast.stmt],
@@ -518,10 +749,10 @@ class PythonStaticAnalyzer:
 
     @classmethod
     def _import_bindings(
-        cls, file: str, tree: ast.Module
+        cls, file: str, tree: ast.Module, *, module: str | None = None
     ) -> dict[str, str]:
         bindings = {}
-        module = cls._module_name(file)
+        module = module or cls._module_name(file)
         package = module if file.replace("\\", "/").endswith(
             "/__init__.py"
         ) else module.rsplit(".", 1)[0] if "." in module else ""

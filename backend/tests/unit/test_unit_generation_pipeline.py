@@ -182,7 +182,7 @@ class AccountService:
     )
 
 
-def test_stage4_contract_contains_fixture_mock_patch_parameterization_and_aaa(tmp_path):
+def test_stage4_contract_contains_fixture_mock_patch_docstring_and_aaa(tmp_path):
     context = _context()
     context["test_targets"][0]["dependencies"] = ["dependency.calculate"]
     generated = DeterministicUnitTestGenerator().generate(context)
@@ -196,12 +196,102 @@ def test_stage4_contract_contains_fixture_mock_patch_parameterization_and_aaa(tm
     assert "@pytest.fixture" in source
     assert "MagicMock" in source
     assert "patch.object" in source
-    assert "@pytest.mark.parametrize" in source
+    assert '"""Unit behavior of add."""' in source
+    assert "@pytest.mark.parametrize('_unit_iteration', [0])" not in source
     assert "# Arrange" in source
     assert "# Act" in source
     assert "# Assert" in source
     forbidden = ("urllib", "urlopen", "uvicorn", "openapi", "http://", "https://")
     assert not any(item in source.casefold() for item in forbidden)
+
+
+def test_stage4_recommends_professional_test_hierarchy():
+    generated = DeterministicUnitTestGenerator().generate({
+        "functions": [{
+            "file": "app/services/accounts.py",
+            "name": "transfer",
+            "qualified_name": "app.services.accounts.transfer",
+            "parameters": ["amount"],
+        }],
+        "test_targets": [{
+            "file": "app/services/accounts.py",
+            "symbol": "transfer",
+        }],
+    })
+
+    case = test_case_schema.TestCase.model_validate(
+        generated["generated_test_cases"][0]
+    )
+
+    assert case.traceability["suggested_test_path"] == (
+        "tests/services/test_accounts.py"
+    )
+
+
+def test_stage4_classifies_external_dependencies_and_recommends_mocks():
+    context = _context()
+    context["test_targets"][0]["dependencies"] = [
+        "repository.commit",
+        "redis.get",
+        "http_client.post",
+        "os.environ",
+        "uuid.uuid4",
+        "mailer.send",
+        "stripe.charge",
+    ]
+
+    generated = DeterministicUnitTestGenerator().generate(context)
+    case = test_case_schema.TestCase.model_validate(
+        generated["generated_test_cases"][0]
+    )
+
+    assert case.unit_test is not None
+    assert set(case.unit_test.fixture_names) >= {
+        "mock_database",
+        "mock_redis",
+        "mock_network",
+        "mock_environment",
+        "mock_uuid",
+        "mock_email",
+        "mock_payment",
+        "monkeypatch",
+    }
+    recommendations = case.traceability["mock_recommendations"]
+    assert {item["kind"] for item in recommendations} >= {
+        "database", "redis", "network", "environment", "uuid", "email", "payment"
+    }
+    assert next(
+        item for item in recommendations if item["dependency"] == "http_client.post"
+    )["strategy"] == "AsyncMock"
+    assert "monkeypatch.setenv" in case.unit_test.generated_code
+
+
+def test_stage4_variants_have_distinct_executable_assertion_contracts():
+    context = _context()
+    context["test_targets"][0].update({
+        "branches": ["left is zero"],
+        "exceptions": ["ValueError"],
+        "security_findings": [{"rule_id": "python.lang.security.audit"}],
+    })
+
+    generated = DeterministicUnitTestGenerator().generate(context)
+    cases = [
+        test_case_schema.TestCase.model_validate(item)
+        for item in generated["generated_test_cases"]
+    ]
+
+    assert {case.category.value for case in cases} == {
+        "positive", "negative", "boundary", "exception/integration", "security"
+    }
+    assert len({case.unit_test.generated_code for case in cases if case.unit_test}) == 5
+    for case in cases:
+        assert case.unit_test is not None
+        source = case.unit_test.generated_code
+        assert "# Arrange" in source
+        assert "# Act" in source
+        assert "# Assert" in source
+        assert "assert result is not None" not in source
+        assert "assert not isinstance(result, BaseException)" in source
 
 
 def test_stage5_verifies_unit_syntax_import_contract_and_duplicates():
