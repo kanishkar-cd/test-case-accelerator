@@ -376,6 +376,7 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
     understanding_result = {
         "project_summary": "Persisted project",
         "architecture": "Layered",
+        "_artifact_version": {"composite": "internal"},
         "test_generation": generation,
         "test_verification": verification,
         "quality_checkpoint": {
@@ -412,6 +413,7 @@ def test_get_latest_pipeline_state_restores_persisted_artifacts(client) -> None:
     assert body["dependency"]["run_id"] == str(dependency_run_id)
     assert body["understanding"]["run_id"] == str(understanding_run_id)
     assert "quality_checkpoint" not in body["understanding"]["result"]
+    assert "_artifact_version" not in body["understanding"]["result"]
     assert body["generation"] == generation
     assert body["verification"] == verification
     assert body["runtime_preparation"] == runtime_plan

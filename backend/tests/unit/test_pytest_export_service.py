@@ -72,6 +72,33 @@ def test_export_contains_executable_pytest_project() -> None:
         Path(archive_path).unlink(missing_ok=True)
 
 
+def test_export_wraps_deterministic_body_with_runtime_support() -> None:
+    case = _case(code="""import importlib
+module = importlib.import_module('app.services.auth')
+target = _resolve_unit_target(module, 'authenticate')
+args, kwargs = _unit_arguments(target)
+result = target(*args, **kwargs)
+assert result is not None
+""")
+    case["unit_test"].update({
+        "module": "app.services.auth",
+        "file": "app/services/auth.py",
+        "symbol": "authenticate",
+    })
+    service = PytestExportService(generator_version="1.0")
+    archive_path = service.create_archive(
+        project_name="Runtime export", pipeline_state=_state([case]),
+    )
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            module = archive.read("test-suite/tests/services/test_auth.py").decode()
+            assert "def _resolve_unit_target" in module
+            assert "def test_ut_1(dependency_mock, monkeypatch):" in module
+            assert "_import_unit_module('app.services.auth', 'app/services/auth.py')" in module
+    finally:
+        Path(archive_path).unlink(missing_ok=True)
+
+
 def test_export_consolidates_shared_fixtures_and_testing_dependencies() -> None:
     code = """import pytest
 from unittest.mock import MagicMock

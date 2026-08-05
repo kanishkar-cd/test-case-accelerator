@@ -2,16 +2,22 @@
 
 import uuid
 import logging
+import time
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.models.code_understanding import (
     CodeUnderstandingRun,
     CodeUnderstandingStatus,
+)
+from app.database.retry import (
+    MAX_DATABASE_RETRIES,
+    is_transient_database_error,
+    retry_delay,
 )
 
 logger = logging.getLogger(__name__)
@@ -186,6 +192,21 @@ class CodeUnderstandingRepository:
         self._commit_and_refresh(run, method="prepare_forced_rerun")
         return run
 
+    def prepare_artifact_regeneration(
+        self, run: CodeUnderstandingRun
+    ) -> CodeUnderstandingRun:
+        """Atomically clear stale artifacts and return a completed run to RUNNING."""
+        run.result = None
+        run.status = CodeUnderstandingStatus.RUNNING
+        run.started_at = datetime.now(UTC)
+        run.finished_at = None
+        run.error_message = None
+        run.failed_stage = None
+        run.failure_reason = None
+        run.last_successful_stage = None
+        self._commit_and_refresh(run, method="prepare_artifact_regeneration")
+        return run
+
     def mark_stage_completed(
         self, run: CodeUnderstandingRun, stage: str
     ) -> CodeUnderstandingRun:
@@ -346,15 +367,54 @@ class CodeUnderstandingRepository:
     def _commit_and_refresh(
         self, run: CodeUnderstandingRun, *, method: str = "state_transition"
     ) -> None:
+        values = {
+            column.key: deepcopy(getattr(run, column.key))
+            for column in CodeUnderstandingRun.__mapper__.column_attrs
+        }
+        for retry in range(MAX_DATABASE_RETRIES + 1):
+            try:
+                self._session.commit()
+                self._session.refresh(run)
+                return
+            except Exception as error:
+                self._session.rollback()
+                if (
+                    not is_transient_database_error(error)
+                    or retry >= MAX_DATABASE_RETRIES
+                ):
+                    logger.exception(
+                        "Repository database failure method=%s "
+                        "entity=CodeUnderstandingRun entity_id=%s retries=%d",
+                        method,
+                        values.get("id"),
+                        retry,
+                    )
+                    raise
+                self._dispose_invalid_connection()
+                attempt = retry + 1
+                delay = retry_delay(attempt)
+                logger.warning(
+                    "Transient database failure; retrying method=%s "
+                    "entity=CodeUnderstandingRun entity_id=%s attempt=%d/%d "
+                    "delay_seconds=%.2f error=%s",
+                    method,
+                    values.get("id"),
+                    attempt,
+                    MAX_DATABASE_RETRIES,
+                    delay,
+                    type(error).__name__,
+                )
+                for key, value in values.items():
+                    setattr(run, key, deepcopy(value))
+                self._session.add(run)
+                time.sleep(delay)
+
+    def _dispose_invalid_connection(self) -> None:
         try:
-            self._session.commit()
-            self._session.refresh(run)
-        except SQLAlchemyError:
-            self._session.rollback()
-            logger.exception(
-                "Repository database failure method=%s entity=CodeUnderstandingRun "
-                "entity_id=%s",
-                method,
-                run.id,
-            )
-            raise
+            bind = self._session.get_bind()
+            engine = getattr(bind, "engine", bind)
+            dispose = getattr(engine, "dispose", None)
+            if callable(dispose):
+                dispose(close=False)
+        except Exception:
+            logger.exception("Failed to dispose invalid database connection")

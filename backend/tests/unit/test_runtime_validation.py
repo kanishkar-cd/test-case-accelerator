@@ -11,8 +11,9 @@ from app.schemas.runtime_preparation import (
     RuntimeExecutionTarget,
     RuntimePreparationIssue,
 )
-from app.schemas.test_case import TestCase as Case
+from app.schemas.test_case import TestCase as Case, UnitTestSpecification
 from app.services.runtime.execution_manager import ExecutionManager
+from app.services.runtime.dependency_preparer import DependencyPreparationResult
 from app.services.runtime.pytest_runner import PytestRunResult, PytestRunner
 from app.services.runtime.report_generator import ReportGenerator
 from app.services.runtime.result_collector import ResultCollector
@@ -83,6 +84,95 @@ def test_file_builder_compiles_executable_runtime_plan(tmp_path) -> None:
         "http://example/projects/7?notify=True"
     )
     assert result.not_executable == []
+
+
+def _unit_case(symbol: str, file: str = "users.py") -> Case:
+    return Case(
+        id="UT-SYMBOL",
+        title="Unit symbol",
+        description="Resolve the canonical unit symbol",
+        category="positive",
+        priority="medium",
+        severity="major",
+        steps=["Invoke target"],
+        expected_results=["Target executes"],
+        unit_test=UnitTestSpecification(
+            module="users",
+            symbol=symbol,
+            file=file,
+            generated_code=(
+                "module = importlib.import_module('users')\n"
+                f"target = _resolve_unit_target(module, {symbol!r})\n"
+                "args, kwargs = _unit_arguments(target)\n"
+                "result = target(*args, **kwargs)"
+            ),
+        ),
+    )
+
+
+def test_file_builder_repairs_bare_symbol_to_canonical_owner_method(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "users.py").write_text(
+        "class UserService:\n"
+        "    def create_user(self, email: str):\n"
+        "        return email\n",
+        encoding="utf-8",
+    )
+
+    result = TestFileBuilder().build(
+        [_unit_case("create_user")], workspace=tmp_path
+    )
+
+    assert len(result.executable) == 1
+    generated = result.test_file.read_text(encoding="utf-8")
+    assert "_resolve_unit_target(module, 'UserService.create_user')" in generated
+
+
+def test_file_builder_rejects_unresolved_executable_symbol(tmp_path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "users.py").write_text(
+        "def existing_user():\n    return True\n", encoding="utf-8"
+    )
+
+    result = TestFileBuilder().build(
+        [_unit_case("create_user")], workspace=tmp_path
+    )
+
+    assert result.test_file is None
+    assert result.executable == []
+    assert result.not_executable[0]["runtime_status"] == "NotExecutable"
+    assert "Unresolved executable target" in (
+        result.not_executable[0]["assertion_failure"]
+    )
+
+
+def test_semantic_unit_values_are_valid_and_variant_specific(tmp_path) -> None:
+    result = TestFileBuilder().build(
+        [_case()], workspace=tmp_path, base_url="http://example"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "generated_semantic_values", result.test_file
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    assert module._unit_value(str, "email", "positive") == "user@example.com"
+    assert module._unit_value(str, "phone", "boundary") == "4155552671"
+    assert module._unit_value(str, "email", "negative") == "invalid-email"
+    assert module._unit_value(
+        module.inspect.Signature.empty, "email", "positive"
+    ) == "user@example.com"
+    assert str(module._unit_value(module.UUID, "user_uuid", "positive")) == (
+        "00000000-0000-0000-0000-000000000001"
+    )
+    generated = result.test_file.read_text(encoding="utf-8")
+    assert "if isinstance(model_fields, dict)" in generated
+    assert 'else getattr(owner, "__fields__", None)' in generated
 
 
 def test_file_builder_orders_resource_creation_before_dependent_request(
@@ -278,6 +368,36 @@ def test_execution_manager_coordinates_builder_runner_collector_and_cleanup(tmp_
     builder.build.assert_called_once()
     runner.run.assert_called_once()
     collector.collect.assert_called_once()
+
+
+def test_execution_manager_classifies_dependency_preparation_failure(
+    tmp_path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    builder, runner, collector, preparer = Mock(), Mock(), Mock(), Mock()
+    preparer.prepare.return_value = DependencyPreparationResult(
+        success=False,
+        error="Dependency preparation failed: email-validator unavailable",
+    )
+    manager = ExecutionManager(
+        builder, runner, collector, ReportGenerator(), preparer
+    )
+
+    outcome = manager.execute(
+        source_directory=source,
+        test_cases=[_case()],
+        base_url="http://example",
+        timeout_seconds=10,
+    )
+
+    assert outcome.results[0]["runtime_status"] == "NotExecutable"
+    assert outcome.results[0]["expected_result"]["kind"] == (
+        "dependency_preparation"
+    )
+    assert outcome.summary["runtime_preparation_failures"] == 1
+    builder.build.assert_not_called()
+    runner.run.assert_not_called()
 
 
 def _obsolete_runtime_validation_service_loads_stage_six_and_persists_results(tmp_path) -> None:
@@ -686,6 +806,29 @@ def test_report_generator_counts_all_runtime_outcomes() -> None:
         "passed": 1, "failed": 1, "skipped": 1, "not_executable": 1,
         "total": 4, "executed": 2, "pass_rate": 50.0,
     }
+
+
+def test_runtime_inputs_fall_back_to_completed_stage_four_generation() -> None:
+    generated = _case().model_dump(mode="json")
+
+    tests, failures, available_ids = RuntimeValidationService._runtime_inputs({
+        "test_generation": {"generated_test_cases": [generated]},
+    })
+
+    assert [item.id for item in tests] == [generated["id"]]
+    assert failures == []
+    assert available_ids == {generated["id"]}
+
+
+def test_runtime_inputs_use_generation_when_optimization_suite_is_empty() -> None:
+    generated = _case().model_dump(mode="json")
+
+    tests, _, _ = RuntimeValidationService._runtime_inputs({
+        "quality_optimization": {"optimized_test_suite": []},
+        "test_generation": {"generated_test_cases": [generated]},
+    })
+
+    assert [item.id for item in tests] == [generated["id"]]
 
 
 def _obsolete_runtime_validation_retry_reuses_previous_execution_inputs() -> None:

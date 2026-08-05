@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,22 +126,66 @@ def _import_unit_module(module_name, source_file):
 def dependency_mock():
     return MagicMock(name="dependency")
 
-def _unit_value(annotation, name):
+def _constraint(metadata, *names):
+    values = [metadata] if metadata is not None else []
+    values.extend(getattr(metadata, "metadata", []) or [])
+    for item in values:
+        for name in names:
+            value = getattr(item, name, None)
+            if value is not None:
+                return value
+    return None
+
+def _unit_value(annotation, name, variant="positive", metadata=None):
     origin = get_origin(annotation)
     arguments = [item for item in get_args(annotation) if item is not type(None)]
     if origin is not None and arguments:
         annotation = origin if origin in {{list, dict, set, tuple}} else arguments[0]
-    string_value = (
-        "00:" + "00" * 32
-        if any(token in name.casefold() for token in ("encoded", "hash", "digest"))
-        else "unit-value"
-    )
+    lowered = name.casefold()
+    annotation_name = str(getattr(annotation, "__name__", annotation)).casefold()
+    negative = variant == "negative"
+    if "email" in lowered or "email" in annotation_name:
+        string_value = "invalid-email" if negative else "user@example.com"
+    elif "uuid" in lowered or "uuid" in annotation_name:
+        string_value = "not-a-uuid" if negative else "00000000-0000-4000-8000-000000000001"
+    elif any(token in lowered for token in ("phone", "mobile", "telephone")):
+        string_value = "123" if negative else "4155552671"
+    elif any(token in lowered for token in ("url", "uri", "website")):
+        string_value = (
+            "not-a-url" if negative else "https" + "://example.com/resource"
+        )
+    elif any(token in lowered for token in ("encoded", "hash", "digest")):
+        string_value = "invalid" if negative else "00:" + "00" * 32
+    elif any(token in lowered for token in ("password", "secret")):
+        string_value = "" if negative else "ValidPass123!"
+    elif any(token in lowered for token in ("username", "user_name", "login")):
+        string_value = "" if negative else "test_user"
+    elif "name" in lowered:
+        string_value = "" if negative else "Test User"
+    else:
+        string_value = "" if negative else "valid-value"
+    minimum_length = _constraint(metadata, "min_length")
+    if not negative and isinstance(minimum_length, int):
+        string_value = string_value.ljust(minimum_length, "x")
+    if negative and isinstance(minimum_length, int) and minimum_length > 0:
+        string_value = ""
+    lower_bound = _constraint(metadata, "ge", "gt")
+    upper_bound = _constraint(metadata, "le", "lt")
+    numeric_value = 1
+    if isinstance(lower_bound, (int, float)):
+        numeric_value = lower_bound + (1 if _constraint(metadata, "gt") is not None else 0)
+    elif isinstance(upper_bound, (int, float)):
+        numeric_value = upper_bound - (1 if _constraint(metadata, "lt") is not None else 0)
+    if negative:
+        numeric_value = (
+            lower_bound - 1 if isinstance(lower_bound, (int, float)) else -1
+        )
     values = {{
         str: string_value,
-        int: 1,
-        float: 1.0,
-        bool: True,
-        bytes: b"unit-value",
+        int: int(numeric_value),
+        float: float(numeric_value),
+        bool: not negative,
+        bytes: string_value.encode("utf-8"),
         date: date.today(),
         datetime: datetime.now(),
         UUID: UUID(int=1),
@@ -155,15 +200,60 @@ def _unit_value(annotation, name):
         upload.content_type = "text/plain"
         upload.read = AsyncMock(return_value=b"")
         return upload
+    if annotation is UUID and negative:
+        return "not-a-uuid"
+    model_fields = getattr(annotation, "model_fields", None)
+    if isinstance(model_fields, dict):
+        payload = {{
+            field_name: _unit_value(
+                field.annotation, field_name, variant, field
+            )
+            for field_name, field in model_fields.items()
+            if getattr(field, "is_required", lambda: True)()
+        }}
+        if negative and callable(getattr(annotation, "model_construct", None)):
+            return annotation.model_construct(**payload)
+        try:
+            return annotation(**payload)
+        except Exception:
+            if callable(getattr(annotation, "model_construct", None)):
+                return annotation.model_construct(**payload)
+    if annotation_name in {{"str", "string"}}:
+        return string_value
+    if annotation_name in {{"int", "integer"}}:
+        return int(numeric_value)
+    if annotation_name in {{"float", "number"}}:
+        return float(numeric_value)
+    if annotation_name in {{"bool", "boolean"}}:
+        return not negative
+    if any(token in lowered for token in (
+        "email", "phone", "mobile", "telephone", "url", "uri", "website",
+        "password", "secret", "username", "user_name", "login", "name",
+    )):
+        return string_value
     return values.get(annotation, MagicMock(name=name))
 
 def _resolve_unit_target(module, symbol):
     parts = symbol.split(".")
     value = module
+    if not parts or not hasattr(module, parts[0]):
+        raise LookupError(
+            f"Validated runtime symbol is unavailable: {{module.__name__}}.{{symbol}}"
+        )
     if len(parts) > 1:
         owner = getattr(module, parts[0])
+        if not hasattr(owner, parts[1]):
+            raise LookupError(
+                f"Validated owner method is unavailable: {{symbol}}"
+            )
         model_fields = getattr(owner, "model_fields", None)
-        legacy_fields = getattr(owner, "__fields__", None)
+        # Pydantic v2 exposes ``__fields__`` only as a deprecated compatibility
+        # property. Consult it lazily when the v2 API is genuinely unavailable.
+        legacy_fields = (
+            None
+            if isinstance(model_fields, dict)
+            else getattr(owner, "__fields__", None)
+        )
         if callable(getattr(owner, "model_construct", None)) and isinstance(model_fields, dict):
             instance = owner.model_construct(**{{
                 name: _unit_value(field.annotation, name)
@@ -178,7 +268,21 @@ def _resolve_unit_target(module, symbol):
             }})
         else:
             try:
-                instance = owner.__new__(owner)
+                constructor_parameters = [
+                    parameter
+                    for parameter in inspect.signature(owner).parameters.values()
+                    if parameter.name not in {{"self", "cls"}}
+                ]
+                if all(
+                    parameter.default is not parameter.empty
+                    or parameter.kind in {{
+                        parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD
+                    }}
+                    for parameter in constructor_parameters
+                ):
+                    instance = owner()
+                else:
+                    instance = owner.__new__(owner)
             except TypeError:
                 instance = MagicMock(spec=owner)
         try:
@@ -190,10 +294,12 @@ def _resolve_unit_target(module, symbol):
         value = instance
         parts = parts[1:]
     for part in parts:
+        if not hasattr(value, part):
+            raise LookupError(f"Validated runtime symbol is unavailable: {{symbol}}")
         value = getattr(value, part)
     return value
 
-def _unit_arguments(target, dependency_mock):
+def _unit_arguments(target, dependency_mock, variant="positive"):
     args = []
     kwargs = {{}}
     for parameter in inspect.signature(target).parameters.values():
@@ -201,7 +307,22 @@ def _unit_arguments(target, dependency_mock):
             continue
         if parameter.kind in {{parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD}}:
             continue
-        value = _unit_value(parameter.annotation, parameter.name)
+        semantic_name = parameter.name
+        semantic_metadata = (
+            parameter.default if parameter.default is not parameter.empty else None
+        )
+        owner = getattr(target, "__self__", None)
+        owner_type = owner if inspect.isclass(owner) else type(owner)
+        owner_fields = getattr(owner_type, "model_fields", None)
+        if (
+            semantic_name.casefold() in {{"v", "value"}}
+            and isinstance(owner_fields, dict)
+            and len(owner_fields) == 1
+        ):
+            semantic_name, semantic_metadata = next(iter(owner_fields.items()))
+        value = _unit_value(
+            parameter.annotation, semantic_name, variant, semantic_metadata,
+        )
         if parameter.default is not parameter.empty:
             default_type = type(parameter.default)
             is_dependency_marker = (
@@ -357,8 +478,18 @@ class TestFileBuilder:
                     },
                 ))
                 continue
+            specification, resolution_error = self._validated_specification(
+                specification, workspace / "source"
+            )
+            if specification is None:
+                rejected.append(self._not_executable(
+                    case_id,
+                    resolution_error or "Executable symbol could not be resolved",
+                ))
+                continue
             code = specification.generated_code.replace(
-                "_unit_arguments(target)", "_unit_arguments(target, dependency_mock)"
+                "_unit_arguments(target)",
+                "_unit_arguments(target, dependency_mock, test_variant)",
             )
             module_name = self._module_name(specification)
             code = re.sub(
@@ -570,9 +701,12 @@ class TestFileBuilder:
             and case.symbol
             and case.generated_code
         ):
+            qualified = case.traceability.get("qualified_symbol")
             return case.test_case_id, UnitTestSpecification(
                 module=case.module,
-                symbol=case.symbol,
+                symbol=(
+                    str(qualified) if isinstance(qualified, str) else case.symbol
+                ),
                 file=str(case.traceability.get("file", "")),
                 generated_code=case.generated_code,
             )
@@ -595,8 +729,10 @@ class TestFileBuilder:
         return f'"""{purpose}."""'
 
     @staticmethod
-    def _not_executable(case_id: str) -> dict[str, Any]:
-        message = (
+    def _not_executable(
+        case_id: str, message: str | None = None
+    ) -> dict[str, Any]:
+        message = message or (
             "No executable unit contract or complete HTTP route, method, and "
             "expected-status metadata was supplied"
         )
@@ -609,6 +745,86 @@ class TestFileBuilder:
             "logs": None,
             "execution_time_ms": 0.0,
         }
+
+    @classmethod
+    def _validated_specification(
+        cls,
+        specification: UnitTestSpecification,
+        source_root: Path,
+    ) -> tuple[UnitTestSpecification | None, str | None]:
+        """Resolve a unit symbol against its canonical uploaded source file."""
+        if not source_root.is_dir():
+            return specification, None
+        source_file = (source_root / specification.file).resolve()
+        try:
+            source_file.relative_to(source_root.resolve())
+            tree = ast.parse(source_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, SyntaxError, ValueError) as error:
+            return None, f"Executable target source could not be loaded: {error}"
+
+        module_name = cls._module_name(specification)
+        symbol = specification.symbol
+        if symbol.startswith(f"{module_name}."):
+            symbol = symbol[len(module_name) + 1:]
+        top_level = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+
+        def resolves(candidate: str) -> bool:
+            parts = candidate.split(".")
+            node = top_level.get(parts[0])
+            if node is None:
+                return False
+            if len(parts) == 1:
+                return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for part in parts[1:]:
+                if not isinstance(node, ast.ClassDef):
+                    return False
+                node = next(
+                    (
+                        child for child in node.body
+                        if isinstance(child, (
+                            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef
+                        )) and child.name == part
+                    ),
+                    None,
+                )
+                if node is None:
+                    return False
+            return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+
+        if resolves(symbol):
+            canonical = symbol
+        else:
+            leaf = symbol.rsplit(".", 1)[-1]
+            owners = [
+                f"{node.name}.{child.name}"
+                for node in tree.body if isinstance(node, ast.ClassDef)
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name == leaf
+            ]
+            if len(owners) != 1:
+                return None, (
+                    f"Unresolved executable target {specification.symbol!r} "
+                    f"in {specification.file}"
+                )
+            canonical = owners[0]
+
+        if canonical == specification.symbol:
+            return specification, None
+        generated_code = re.sub(
+            r"_resolve_unit_target\(module,\s*(['\"]).*?\1\)",
+            f"_resolve_unit_target(module, {canonical!r})",
+            specification.generated_code,
+            count=1,
+        )
+        return specification.model_copy(update={
+            "symbol": canonical,
+            "generated_code": generated_code,
+        }), None
 
     @staticmethod
     def _module_name(specification: UnitTestSpecification) -> str:

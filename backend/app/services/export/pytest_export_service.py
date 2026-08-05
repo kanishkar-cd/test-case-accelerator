@@ -9,11 +9,14 @@ import os
 import re
 import sys
 import tempfile
+import textwrap
 import zipfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from app.services.runtime.test_file_builder import UNIT_TEST_PREAMBLE
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +58,7 @@ class PytestExportService:
         for index, case in enumerate(cases):
             if not isinstance(case, dict):
                 raise ExportArtifactError(f"Generated test at index {index} is not an object")
-            code = self._generated_code(case, index)
+            code = self._exportable_code(case, index)
             path = self._safe_test_path(case, index)
             module_code, fixtures, imports = self._split_fixtures(
                 code, case_index=index
@@ -146,6 +149,44 @@ class PytestExportService:
             raise ExportArtifactError(f"Generated test at index {index} has no executable Python code")
         return code.strip() + "\n"
 
+    @classmethod
+    def _exportable_code(cls, case: dict[str, Any], index: int) -> str:
+        """Wrap Stage 4 body fragments with the Stage 6 runtime contract."""
+        code = cls._generated_code(case, index)
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as error:
+            raise ExportArtifactError(
+                f"Generated test at index {index} contains invalid Python"
+            ) from error
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_")
+            for node in tree.body
+        ):
+            return code
+        unit_test = case.get("unit_test") or {}
+        module = str(unit_test.get("module") or "")
+        source_file = str(unit_test.get("file") or (case.get("traceability") or {}).get("file") or "")
+        if not module or not source_file:
+            raise ExportArtifactError(
+                f"Generated test at index {index} lacks module or source-file metadata"
+            )
+        code = code.replace(
+            f"module = importlib.import_module({module!r})",
+            f"module = _import_unit_module({module!r}, {source_file!r})",
+            1,
+        ).replace(
+            "_unit_arguments(target)",
+            "_unit_arguments(target, dependency_mock, test_variant)",
+        )
+        identifier = re.sub(r"[^a-zA-Z0-9_]+", "_", str(case.get("id") or index)).strip("_").casefold()
+        return (
+            f"def test_{identifier}(dependency_mock, monkeypatch):\n"
+            + textwrap.indent(code.rstrip(), "    ")
+            + "\n"
+        )
+
     @staticmethod
     def _safe_test_path(case: dict[str, Any], index: int) -> PurePosixPath:
         traceability = case.get("traceability")
@@ -218,7 +259,17 @@ class PytestExportService:
         result = ast.unparse(ast.fix_missing_locations(merged)).strip()
         if not result:
             raise ExportArtifactError(f"No executable content remains for {path}")
-        return result + "\n"
+        preamble = UNIT_TEST_PREAMBLE.format(
+            result_directory=".testforge-results",
+            base_url="",
+        )
+        start = preamble.index("# TESTFORGE_HTTP_SUPPORT_START")
+        end = preamble.index("# TESTFORGE_HTTP_SUPPORT_END")
+        preamble = (
+            preamble[:start]
+            + preamble[end + len("# TESTFORGE_HTTP_SUPPORT_END"):]
+        ).rstrip()
+        return preamble + "\n\n" + result + "\n"
 
     @staticmethod
     def _conftest(fixtures: dict[str, str], imports: set[str]) -> str:

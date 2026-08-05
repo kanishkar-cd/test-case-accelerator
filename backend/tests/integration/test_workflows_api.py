@@ -8,6 +8,7 @@ from app.dependencies.project import (
 from app.dependencies.workflow import get_workflow_service
 from app.main import app
 from app.services.workflow_service import WorkflowResult
+from app.database.models.code_understanding import CodeUnderstandingStatus
 
 
 def test_github_workflow_runs_automatically_through_stage_four(client, project_factory) -> None:
@@ -146,3 +147,47 @@ def test_openapi_exposes_workflow_and_independent_stage_routes(client) -> None:
     assert "/projects/upload" in paths
     assert "/projects/{project_id}/dependencies" in paths
     assert "/projects/{project_id}/understand" in paths
+
+
+def test_workflow_state_strips_internal_artifact_metadata(
+    client, project_factory,
+) -> None:
+    project = project_factory()
+    project_repository = Mock()
+    project_repository.get_by_id.return_value = project
+    persisted_result = {
+        "project_summary": "Partial Stage 3 result",
+        "architecture": "Layered",
+        "_artifact_version": {"composite": "internal"},
+        "artifact_versions": {"test_generation": []},
+        "quality_checkpoint": {"processing_status": "in_progress"},
+    }
+    run = Mock(
+        id=project.id,
+        status=CodeUnderstandingStatus.COMPLETED,
+        result=persisted_result,
+        failed_stage=None,
+        failure_reason=None,
+        retry_count=0,
+        last_successful_stage="stage_3",
+    )
+    workflow_service = Mock()
+    workflow_service.state.return_value = WorkflowResult(
+        project=project,
+        current_stage="stage_3",
+        completed_stage="stage_3",
+        next_stage="stage_4",
+        code_understanding_run=run,
+    )
+    app.dependency_overrides[get_project_repository] = lambda: project_repository
+    app.dependency_overrides[get_workflow_service] = lambda: workflow_service
+
+    response = client.get(f"/workflows/{project.id}/state")
+
+    assert response.status_code == 200
+    result = response.json()["pipeline"]["result"]
+    assert result["project_summary"] == "Partial Stage 3 result"
+    assert "_artifact_version" not in result
+    assert result["artifact_versions"] == {"test_generation": []}
+    assert "quality_checkpoint" not in result
+    assert persisted_result["_artifact_version"] == {"composite": "internal"}

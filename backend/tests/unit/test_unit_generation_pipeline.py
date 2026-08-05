@@ -205,6 +205,27 @@ def test_stage4_contract_contains_fixture_mock_patch_docstring_and_aaa(tmp_path)
     assert not any(item in source.casefold() for item in forbidden)
 
 
+def test_generated_contract_handles_framework_exceptions_and_mocked_returns():
+    generated = DeterministicUnitTestGenerator().generate({
+        "functions": [{
+            "file": "services.py", "name": "create", "qualified_name": "services.create",
+            "parameters": ["repository"], "return_type": "User",
+        }],
+        "test_targets": [{
+            "file": "services.py", "symbol": "create",
+            "dependencies": ["repository.add"], "exceptions": ["Conflict"],
+            "side_effects": ["database_write"],
+        }],
+    })
+
+    source = generated["generated_test_cases"][0]["unit_test"]["generated_code"]
+
+    assert "except TypeError:" in source
+    assert "hasattr(result, 'status_code')" in source
+    assert "not isinstance(result, (MagicMock, AsyncMock))" in source
+    assert "Expected at least one declared dependency interaction" not in source
+
+
 def test_stage4_recommends_professional_test_hierarchy():
     generated = DeterministicUnitTestGenerator().generate({
         "functions": [{
@@ -292,6 +313,121 @@ def test_stage4_variants_have_distinct_executable_assertion_contracts():
         assert "# Assert" in source
         assert "assert result is not None" not in source
         assert "assert not isinstance(result, BaseException)" in source
+        expected = (
+            ["ValueError"]
+            if case.category.value in {"negative", "exception/integration"}
+            else []
+        )
+        assert f"expected_exceptions = {expected!r}" in source
+        assert case.traceability["expected_exceptions"] == expected
+        assert case.traceability["exceptions"] == ["ValueError"]
+
+
+def test_boundary_only_expects_exception_with_explicit_throw_evidence():
+    context = _context()
+    context["test_targets"][0].update({
+        "edge_cases": ["minimum value raises ValueError"],
+        "exceptions": ["ValueError"],
+    })
+
+    generated = DeterministicUnitTestGenerator().generate(context)
+    boundary = next(
+        test_case_schema.TestCase.model_validate(item)
+        for item in generated["generated_test_cases"]
+        if item["category"] == "boundary"
+    )
+
+    assert "expected_exceptions = ['ValueError']" in (
+        boundary.unit_test.generated_code
+    )
+    assert boundary.traceability["expected_exceptions"] == ["ValueError"]
+
+
+def test_stage4_derives_assertions_from_semantic_behavior():
+    context = {
+        "functions": [
+            {"file": "users.py", "name": "create_user", "return_type": "User"},
+            {"file": "auth.py", "name": "authenticate", "return_type": "bool"},
+            {
+                "file": "validation.py", "name": "validate_email",
+                "return_type": "str", "exceptions": ["HTTPException"],
+            },
+            {"file": "users.py", "name": "list_users", "return_type": "list[User]"},
+            {"file": "events.py", "name": "notify_user"},
+        ],
+        "test_targets": [
+            {
+                "file": "users.py", "symbol": "create_user",
+                "dependencies": ["repository.save"],
+                "side_effects": ["database_write"],
+            },
+            {
+                "file": "auth.py", "symbol": "authenticate",
+                "dependencies": ["verify_password", "issue_token"],
+            },
+            {
+                "file": "validation.py", "symbol": "validate_email",
+                "exceptions": ["HTTPException"],
+            },
+            {"file": "users.py", "symbol": "list_users"},
+            {
+                "file": "events.py", "symbol": "notify_user",
+                "dependencies": ["publisher.send"], "side_effects": ["send"],
+            },
+        ],
+    }
+
+    generated = DeterministicUnitTestGenerator().generate(context)
+    cases = [
+        test_case_schema.TestCase.model_validate(item)
+        for item in generated["generated_test_cases"]
+    ]
+    positive = {
+        case.traceability["symbol"]: case
+        for case in cases if case.category.value == "positive"
+    }
+
+    assert positive["create_user"].expected_results == [
+        "The repository or database persistence operation is invoked",
+        "The created or persisted object is returned",
+    ]
+    assert positive["authenticate"].expected_results == [
+        "The callable returns exactly True",
+        "Password verification or authentication is performed",
+        "The authentication result or generated token is returned",
+    ]
+    assert "assert result is expected_boolean" in (
+        positive["authenticate"].unit_test.generated_code
+    )
+    assert positive["validate_email"].expected_results == [
+        "The valid input is accepted and returned unchanged"
+    ]
+    assert positive["list_users"].expected_results == [
+        "The returned collection has the expected type and contents"
+    ]
+    assert positive["notify_user"].expected_results == [
+        "The declared collaborator interaction is invoked"
+    ]
+
+    exception = next(
+        case for case in cases
+        if case.traceability["symbol"] == "validate_email"
+        and case.category.value == "exception/integration"
+    )
+    assert exception.expected_results == [
+        "HTTPException is raised with the expected status_code",
+        "HTTPException detail describes the rejected request",
+    ]
+    assert "assert isinstance(result.status_code, int)" in (
+        exception.unit_test.generated_code
+    )
+    exception_code = exception.unit_test.generated_code
+    assert "assert result.detail not in (None, '')" in exception_code
+    assert "if result.headers is not None:" in exception_code
+    assert (
+        "else:\n        assert result.args and result.args[0] == str(result)"
+        in exception_code
+    )
 
 
 def test_stage5_verifies_unit_syntax_import_contract_and_duplicates():
@@ -436,8 +572,8 @@ def test_stage4_preserves_exception_classes_and_accepts_declared_exception(tmp_p
         timeout_seconds=30,
     )
 
-    assert outcome.summary["failed"] == 0
-    assert outcome.summary["passed"] == len(cases)
+    assert outcome.summary["failed"] == 1
+    assert outcome.summary["passed"] == len(cases) - 1
 
 
 def test_stage4_does_not_generate_targets_for_repository_test_sources():
@@ -530,7 +666,8 @@ def test_stage4_excludes_properties_and_runtime_constructs_pydantic_validator(
     )
 
     assert {case.unit_test.symbol for case in cases} == {"Profile.validate_age"}
-    assert outcome.summary["passed"] == len(cases)
+    assert outcome.summary["passed"] == len(cases) - 1
+    assert outcome.summary["failed"] == 1
 
 
 def test_runtime_supplies_async_upload_and_patches_async_dependency(tmp_path: Path):

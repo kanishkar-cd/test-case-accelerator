@@ -187,10 +187,21 @@ class RuntimeValidationService:
             tests, failures = cls._from_runtime_plan(plan)
             return tests, failures, {item.test_case_id for item in plan.targets}
         optimization = result.get("quality_optimization")
-        suite = optimization.get("optimized_test_suite") if isinstance(optimization, dict) else None
-        if not isinstance(suite, list):
+        suite = (
+            optimization.get("optimized_test_suite")
+            if isinstance(optimization, dict)
+            else None
+        )
+        if not isinstance(suite, list) or not suite:
+            generation = result.get("test_generation")
+            suite = (
+                generation.get("generated_test_cases")
+                if isinstance(generation, dict)
+                else None
+            )
+        if not isinstance(suite, list) or not suite:
             raise RuntimeArtifactNotReadyError(
-                "A runtime execution plan or completed Stage 6 unit suite is required"
+                "A runtime execution plan or completed generated unit suite is required"
             )
         tests = [TestCase.model_validate(item) for item in suite]
         return tests, [], {item.id for item in tests}

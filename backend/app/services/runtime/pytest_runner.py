@@ -27,6 +27,7 @@ class PytestRunner:
     def run(
         self, test_file: Path, *, timeout_seconds: int,
         python_path: Path | None = None,
+        dependency_path: Path | None = None,
     ) -> PytestRunResult:
         junit_path = test_file.parent / "runtime-results.xml"
         command = [
@@ -40,7 +41,10 @@ class PytestRunner:
         }
         if python_path is not None:
             runtime_root = str(python_path.resolve())
-            environment["PYTHONPATH"] = runtime_root
+            paths = [runtime_root]
+            if dependency_path is not None:
+                paths.append(str(dependency_path.resolve()))
+            environment["PYTHONPATH"] = os.pathsep.join(paths)
             environment["TESTFORGE_RUNTIME_SOURCE_ROOT"] = runtime_root
             environment["PYTHONNOUSERSITE"] = "1"
         logger.info(

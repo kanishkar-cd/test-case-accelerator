@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import logging
+import keyword as py_keyword
 import re
+import sys
 import uuid
 from typing import Any, Protocol
 
@@ -826,6 +829,7 @@ class CodeUnderstandingAgent:
                     if isinstance(item, ast.Call)
                     and (name := cls._call_name(item.func)) is not None
                     and not cls._non_runtime_call(item)
+                    and cls._is_collaborator_call(item, node, tree)
                 })
                 targets.append(TestTargetDescription(
                     symbol=node.name,
@@ -852,6 +856,100 @@ class CodeUnderstandingAgent:
                     }),
                 ))
         return targets
+
+    _CONTAINER_METHODS = frozenset({
+        "append", "clear", "copy", "count", "extend", "index", "insert",
+        "items", "keys", "pop", "popitem", "reverse", "setdefault", "sort",
+        "strip", "values",
+    })
+
+    @classmethod
+    def _is_collaborator_call(
+        cls,
+        call: ast.Call,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        tree: ast.Module,
+    ) -> bool:
+        """Return whether a call represents a mockable application dependency.
+
+        Dependency targets are collaborators, not an inventory of every Python
+        operation performed by the target.  Imported third-party/project symbols
+        and calls through parameters are retained; built-ins, container helpers,
+        and standard-library utilities are implementation details.
+        """
+        name = cls._call_name(call.func)
+        if not name or py_keyword.iskeyword(name):
+            return False
+
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf in cls._CONTAINER_METHODS:
+            return False
+        if isinstance(call.func, ast.Name) and call.func.id in vars(builtins):
+            return False
+
+        expression = ast.unparse(call.func)
+        root = expression.split(".", 1)[0]
+        if leaf in {"add", "discard", "get", "remove", "update"}:
+            container_names = {
+                argument.arg
+                for argument in [
+                    *function.args.posonlyargs,
+                    *function.args.args,
+                    *function.args.kwonlyargs,
+                ]
+                if argument.annotation is not None
+                and ast.unparse(argument.annotation).split("[", 1)[0]
+                in {
+                    "dict", "Dict", "list", "List", "Mapping",
+                    "MutableMapping", "MutableSequence", "Sequence",
+                    "set", "Set",
+                }
+            }
+            container_names.update(
+                target.id
+                for statement in ast.walk(function)
+                if isinstance(statement, (ast.Assign, ast.AnnAssign))
+                and isinstance(
+                    statement.value,
+                    (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.DictComp,
+                     ast.ListComp, ast.SetComp),
+                )
+                for target in (
+                    statement.targets
+                    if isinstance(statement, ast.Assign)
+                    else [statement.target]
+                )
+                if isinstance(target, ast.Name)
+            )
+            container_names.update(
+                target.id
+                for statement in ast.walk(function)
+                if isinstance(statement, (ast.Assign, ast.AnnAssign))
+                and isinstance(statement.value, ast.Call)
+                and isinstance(statement.value.func, ast.Name)
+                and statement.value.func.id in {"dict", "list", "set", "tuple"}
+                for target in (
+                    statement.targets
+                    if isinstance(statement, ast.Assign)
+                    else [statement.target]
+                )
+                if isinstance(target, ast.Name)
+            )
+            if root in container_names:
+                return False
+        imported_modules: dict[str, str] = {}
+        for statement in tree.body:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    imported_modules[alias.asname or alias.name.split(".", 1)[0]] = alias.name
+            elif isinstance(statement, ast.ImportFrom) and statement.module:
+                for alias in statement.names:
+                    imported_modules[alias.asname or alias.name] = statement.module
+
+        module = imported_modules.get(root)
+        if module and module.split(".", 1)[0] in sys.stdlib_module_names:
+            return False
+        return True
 
     @staticmethod
     def _runtime_function_nodes(

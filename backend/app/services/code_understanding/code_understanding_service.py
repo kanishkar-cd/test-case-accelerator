@@ -35,6 +35,12 @@ from app.database.repositories.project_repository import ProjectRepository
 from app.prompts.code_understanding import PROMPT_VERSION
 from app.services.ingestion.storage_service import StorageService
 from app.infrastructure.redis import CacheKeyBuilder, CacheManager, CacheTTL
+from app.infrastructure.artifact_version import (
+    ARTIFACT_VERSION_KEY,
+    SEMANTIC_CONTRACT_VERSION,
+    artifact_version_manifest,
+    fingerprint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,19 +247,54 @@ class CodeUnderstandingService:
 
         # Check if we can resume an existing run (idempotency check)
         runs = self._code_understanding_repository.get_by_dependency_run_id(dependency_run_id)
+        active_artifact_version = self._artifact_version_manifest(
+            include_pipeline=include_pipeline
+        )
         if resume_run_id is not None:
             run = self._code_understanding_repository.get_by_id(resume_run_id)
             if run is None:
                 raise CodeUnderstandingRunNotFoundError("Pipeline run not found")
-            stage3_payload = dict(run.result or {})
+            if not self._artifact_version_matches(run, active_artifact_version):
+                self._invalidate_stale_artifacts(
+                    run, project_id, active_artifact_version
+                )
+                stage3_payload = {}
+            else:
+                stage3_payload = dict(run.result or {})
         elif runs:
             run = runs[0]
-            if run.status == CodeUnderstandingStatus.COMPLETED:
-                return run
             if run.status == CodeUnderstandingStatus.RUNNING:
-                raise CodeUnderstandingError("Workflow resume is already running for this project")
-            self._code_understanding_repository.mark_running(run)
-            stage3_payload = dict(run.result or {})
+                raise CodeUnderstandingError(
+                    "Workflow resume is already running for this project"
+                )
+            version_matches = self._artifact_version_matches(
+                run, active_artifact_version
+            )
+            if run.status == CodeUnderstandingStatus.COMPLETED and version_matches:
+                logger.info(
+                    "CACHE HIT artifact=pipeline project_id=%s run_id=%s",
+                    project_id,
+                    run.id,
+                )
+                return run
+            if not version_matches:
+                legacy_payload = dict(run.result or {})
+                if (
+                    ARTIFACT_VERSION_KEY not in legacy_payload
+                    and "project_summary" in legacy_payload
+                ):
+                    self._code_understanding_repository.prepare_forced_rerun(
+                        run, start_stage="stage_4"
+                    )
+                    stage3_payload = legacy_payload
+                else:
+                    self._invalidate_stale_artifacts(
+                        run, project_id, active_artifact_version
+                    )
+                    stage3_payload = {}
+            else:
+                self._code_understanding_repository.mark_running(run)
+                stage3_payload = dict(run.result or {})
         else:
             run = self._code_understanding_repository.create_run(
                 project_id=project_id,
@@ -277,21 +318,43 @@ class CodeUnderstandingService:
             content_hash = self._source_content_hash(
                 project_id, source_directory, dependency_run.files
             )
+            content_hash = fingerprint({
+                "source": content_hash,
+                "semantic": active_artifact_version["semantic"],
+            })
             cache_key = CacheKeyBuilder.code_understanding_content(
                 project_id, content_hash
             )
             if not include_pipeline:
                 cached = self._cache_manager.get(cache_key)
                 cached_run = self._load_cached_run(cached)
-                if cached_run is not None:
+                if (
+                    cached_run is not None
+                    and self._artifact_version_matches(
+                        cached_run, active_artifact_version
+                    )
+                ):
                     logger.info(
-                        "stage3_cache event=hit reuse=true project_id=%s "
+                        "CACHE HIT stage=code-understanding project_id=%s "
                         "execution_seconds=%.3f",
                         project_id, time.perf_counter() - stage3_started,
                     )
                     return cached_run
+                if cached_run is not None:
+                    logger.warning(
+                        "ARTIFACT VERSION MISMATCH source=redis "
+                        "project_id=%s run_id=%s",
+                        project_id,
+                        cached_run.id,
+                    )
+                    self._cache_manager.delete(cache_key)
+                    logger.info(
+                        "CACHE INVALIDATED stage=code-understanding "
+                        "project_id=%s",
+                        project_id,
+                    )
                 logger.info(
-                    "stage3_cache event=miss reuse=false project_id=%s",
+                    "CACHE MISS stage=code-understanding project_id=%s",
                     project_id,
                 )
 
@@ -310,6 +373,7 @@ class CodeUnderstandingService:
                         "test_generation", "test_verification",
                         "quality_evaluation", "quality_optimization",
                         "quality_checkpoint", "runtime_execution_plan",
+                        ARTIFACT_VERSION_KEY,
                     )
                 }
                 result = CodeUnderstandingResult.model_validate(stage3_clean)
@@ -541,6 +605,7 @@ class CodeUnderstandingService:
                         self._code_understanding_repository.save_test_verification(run, stage3_payload["test_verification"])
                         self._dependency_repository.save_analysis_status(dependency_run_id, 5, "test_verification", "completed")
 
+            stage3_payload[ARTIFACT_VERSION_KEY] = active_artifact_version
             completed_run = self._code_understanding_repository.complete(
                 run,
                 stage3_payload,
@@ -566,11 +631,7 @@ class CodeUnderstandingService:
                     )
             return completed_run
         except Exception as error:
-            self._code_understanding_repository.fail(
-                run,
-                self._safe_error_message(error),
-                failed_stage=current_stage,
-            )
+            self._safe_fail_run(run, error, failed_stage=current_stage)
             raise
 
     def generate_test_cases(
@@ -604,9 +665,7 @@ class CodeUnderstandingService:
         try:
             generation = self._test_generation_agent.generate(stage3_payload)
         except Exception as error:
-            self._code_understanding_repository.fail(
-                run, self._safe_error_message(error), failed_stage="stage_4"
-            )
+            self._safe_fail_run(run, error, failed_stage="stage_4")
             raise
         self._code_understanding_repository.save_test_generation(run, generation)
         if (
@@ -781,9 +840,7 @@ class CodeUnderstandingService:
                 test_cases, stage3_payload, source_files
             )
         except Exception as error:
-            self._code_understanding_repository.fail(
-                run, self._safe_error_message(error), failed_stage="stage_5"
-            )
+            self._safe_fail_run(run, error, failed_stage="stage_5")
             raise
         self._code_understanding_repository.save_test_verification(
             run,
@@ -994,7 +1051,7 @@ class CodeUnderstandingService:
                 ):
                     logger.info("CACHE STORE stage=quality project_id=%s", project_id)
             return optimized
-        except SQLAlchemyError:
+        except SQLAlchemyError as error:
             logger.exception(
                 "Stage 6 database failure service=CodeUnderstandingService.%s "
                 "operation=%s entity=CodeUnderstandingRun entity_id=%s",
@@ -1002,6 +1059,13 @@ class CodeUnderstandingService:
                 operation,
                 code_understanding_run_id,
             )
+            if "run" in locals():
+                failed_stage = (
+                    "runtime_preparation"
+                    if operation == "RuntimePreparationService.prepare"
+                    else "stage_6"
+                )
+                self._safe_fail_run(run, error, failed_stage=failed_stage)
             raise
         except Exception as error:
             if "run" in locals():
@@ -1010,11 +1074,7 @@ class CodeUnderstandingService:
                     if operation == "RuntimePreparationService.prepare"
                     else "stage_6"
                 )
-                self._code_understanding_repository.fail(
-                    run,
-                    self._safe_error_message(error),
-                    failed_stage=failed_stage,
-                )
+                self._safe_fail_run(run, error, failed_stage=failed_stage)
             raise
 
     def _persist_runtime_execution_plan(
@@ -1235,12 +1295,31 @@ class CodeUnderstandingService:
             if security_repository is not None
             else None
         )
-        result = dict(understanding_run.result or {}) if understanding_run else {}
+        publishable = bool(
+            understanding_run is not None
+            and understanding_run.status == CodeUnderstandingStatus.COMPLETED
+            and self._artifact_version_matches(
+                understanding_run,
+                self._artifact_version_manifest(include_pipeline=True),
+            )
+        )
+        result = (
+            dict(understanding_run.result or {}) if publishable else {}
+        )
+        if understanding_run is not None and not publishable:
+            logger.warning(
+                "Suppressing partial or stale pipeline artifacts project_id=%s "
+                "run_id=%s status=%s",
+                project_id,
+                understanding_run.id,
+                understanding_run.status,
+            )
         return {
             "project_id": project_id,
             "dependency_run": dependency_run,
             "security_scan_run": security_scan_run,
             "understanding_run": understanding_run,
+            "artifacts_publishable": publishable,
             "test_generation": result.get("test_generation"),
             "test_verification": result.get("test_verification"),
             "quality_optimization": result.get("quality_optimization"),
@@ -1396,3 +1475,92 @@ class CodeUnderstandingService:
         if isinstance(error, CodeUnderstandingError) and message:
             return message[:2_000]
         return "Code understanding failed"
+
+    def _artifact_version_manifest(
+        self, *, include_pipeline: bool
+    ) -> dict[str, str]:
+        """Return the active deterministic identity for Stage 3-6 artifacts."""
+        del include_pipeline  # Component identity is stable across entry points.
+        generation_agent = getattr(self, "_test_generation_agent", None)
+        verification_agent = getattr(self, "_test_verification_agent", None)
+        generation = (
+            generation_agent.cache_fingerprint()
+            if generation_agent is not None
+            else {"enabled": False}
+        )
+        verification = (
+            verification_agent.cache_fingerprint()
+            if verification_agent is not None
+            else {"enabled": False}
+        )
+        return artifact_version_manifest(
+            semantic={
+                "contract_version": SEMANTIC_CONTRACT_VERSION,
+                "prompt_version": getattr(self, "_prompt_version", "unknown"),
+                "model_name": getattr(self, "_model_name", "unknown"),
+            },
+            generator=generation,
+            verification=verification,
+        )
+
+    @staticmethod
+    def _artifact_version_matches(
+        run: CodeUnderstandingRun, active: dict[str, str]
+    ) -> bool:
+        result = run.result if isinstance(run.result, dict) else {}
+        return result.get(ARTIFACT_VERSION_KEY) == active
+
+    def _invalidate_stale_artifacts(
+        self,
+        run: CodeUnderstandingRun,
+        project_id: uuid.UUID,
+        active: dict[str, str],
+    ) -> None:
+        persisted = (
+            run.result.get(ARTIFACT_VERSION_KEY)
+            if isinstance(run.result, dict)
+            else None
+        )
+        logger.warning(
+            "ARTIFACT VERSION MISMATCH project_id=%s run_id=%s "
+            "persisted=%s active=%s",
+            project_id,
+            run.id,
+            persisted,
+            active,
+        )
+        logger.info(
+            "CACHE INVALIDATED artifact=pipeline project_id=%s run_id=%s",
+            project_id,
+            run.id,
+        )
+        cache_manager = getattr(self, "_cache_manager", None)
+        if cache_manager is not None:
+            cache_manager.clear_project(str(project_id))
+        self._code_understanding_repository.prepare_artifact_regeneration(run)
+        logger.info(
+            "REGENERATING artifact=pipeline project_id=%s run_id=%s",
+            project_id,
+            run.id,
+        )
+
+    def _safe_fail_run(
+        self,
+        run: CodeUnderstandingRun,
+        error: Exception,
+        *,
+        failed_stage: str,
+    ) -> None:
+        """Best-effort FAILED transition that never masks the pipeline error."""
+        try:
+            self._code_understanding_repository.fail(
+                run,
+                self._safe_error_message(error),
+                failed_stage=failed_stage,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to persist pipeline failure locally run_id=%s stage=%s",
+                getattr(run, "id", None),
+                failed_stage,
+            )

@@ -82,7 +82,12 @@ def test_code_understanding_cache_hit_skips_agent_and_new_run(tmp_path) -> None:
     )
     cached_run = SimpleNamespace(
         id=uuid4(), status=CodeUnderstandingStatus.COMPLETED,
-        result={"project_summary": "Cached"},
+        result={
+            "project_summary": "Cached",
+            "_artifact_version": service._artifact_version_manifest(
+                include_pipeline=False
+            ),
+        },
     )
     cache.get.return_value = {
         "run_id": str(cached_run.id), "status": "completed", "result": cached_run.result
@@ -124,3 +129,106 @@ def test_failed_stage3_response_is_never_cached(tmp_path) -> None:
         service.understand(project_id, dependency_run_id)
 
     cache.set.assert_not_called()
+
+
+def test_completed_pipeline_is_reused_only_with_current_artifact_version(
+    tmp_path, caplog
+) -> None:
+    service, cache, agent, repository, _, project_id, dependency_run_id = (
+        _service_fixture(tmp_path)
+    )
+    active = service._artifact_version_manifest(include_pipeline=False)
+    completed = SimpleNamespace(
+        id=uuid4(),
+        status=CodeUnderstandingStatus.COMPLETED,
+        result={"_artifact_version": active, "project_summary": "Current"},
+    )
+    repository.get_by_dependency_run_id.return_value = [completed]
+
+    result = service.understand(project_id, dependency_run_id)
+
+    assert result is completed
+    agent.analyze.assert_not_called()
+    assert "CACHE HIT artifact=pipeline" in caplog.text
+
+
+def test_version_mismatch_invalidates_redis_and_regenerates(
+    tmp_path, caplog
+) -> None:
+    service, cache, agent, repository, _, project_id, dependency_run_id = (
+        _service_fixture(tmp_path)
+    )
+    stale = SimpleNamespace(
+        id=uuid4(),
+        status=CodeUnderstandingStatus.COMPLETED,
+        result={
+            "_artifact_version": {
+                "semantic": "old", "generator": "old",
+                "verification": "old", "composite": "old",
+            },
+            "project_summary": "Stale",
+            "test_generation": {"generated_test_cases": []},
+        },
+    )
+    repository.get_by_dependency_run_id.return_value = [stale]
+    repository.prepare_artifact_regeneration.side_effect = lambda run: setattr(
+        run, "result", None
+    )
+    cache.get.return_value = None
+
+    service.understand(project_id, dependency_run_id)
+
+    cache.clear_project.assert_called_once_with(str(project_id))
+    repository.prepare_artifact_regeneration.assert_called_once_with(stale)
+    agent.analyze.assert_called_once()
+    assert "ARTIFACT VERSION MISMATCH" in caplog.text
+    assert "CACHE INVALIDATED" in caplog.text
+    assert "REGENERATING" in caplog.text
+
+
+def test_generator_fingerprint_changes_composite_artifact_version(tmp_path) -> None:
+    service, _, _, _, _, _, _ = _service_fixture(tmp_path)
+    generator = MagicMock()
+    service._test_generation_agent = generator
+    generator.cache_fingerprint.return_value = {"unit_generator_version": "v1"}
+    first = service._artifact_version_manifest(include_pipeline=True)
+    generator.cache_fingerprint.return_value = {"unit_generator_version": "v2"}
+    second = service._artifact_version_manifest(include_pipeline=True)
+
+    assert first["generator"] != second["generator"]
+    assert first["composite"] != second["composite"]
+
+
+def test_failed_pipeline_does_not_publish_partial_artifacts(tmp_path) -> None:
+    service, _, _, repository, _, project_id, _ = _service_fixture(tmp_path)
+    repository.get_latest_by_project_id.return_value = SimpleNamespace(
+        id=uuid4(),
+        status=CodeUnderstandingStatus.FAILED,
+        result={
+            "test_generation": {"generated_test_cases": ["partial"]},
+            "test_verification": {"results": ["partial"]},
+        },
+    )
+
+    state = service.get_latest_pipeline_state(project_id)
+
+    assert state["artifacts_publishable"] is False
+    assert state["test_generation"] is None
+    assert state["test_verification"] is None
+    assert state["quality_optimization"] is None
+    assert state["runtime_execution_plan"] is None
+
+
+def test_secondary_failure_while_marking_failed_does_not_mask_original(
+    tmp_path, caplog
+) -> None:
+    service, _, _, repository, _, _, _ = _service_fixture(tmp_path)
+    repository.fail.side_effect = RuntimeError("database still unavailable")
+
+    service._safe_fail_run(
+        SimpleNamespace(id=uuid4()),
+        RuntimeError("original pipeline failure"),
+        failed_stage="stage_5",
+    )
+
+    assert "Failed to persist pipeline failure locally" in caplog.text

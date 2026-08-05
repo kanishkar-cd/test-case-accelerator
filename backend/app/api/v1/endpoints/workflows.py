@@ -28,6 +28,7 @@ from app.services.dependency.dependency_service import NoSupportedSourceFilesErr
 from app.services.code_understanding.code_understanding_service import (
     CodeUnderstandingError,
 )
+from app.services.code_understanding.public_artifact import public_pipeline_result
 from app.services.ingestion.github_clone_service import GitHubCloneError
 from app.services.workflow_service import WorkflowError, WorkflowResult
 from app.services.security_scan import SecurityScanError
@@ -233,7 +234,7 @@ def _response(result: WorkflowResult) -> WorkflowResponse:
             {
                 "run_id": run.id,
                 "status": run.status,
-                "result": run.result,
+                "result": public_pipeline_result(run.result),
                 "failed_stage": run.failed_stage,
                 "failure_reason": run.failure_reason,
                 "retry_count": run.retry_count,

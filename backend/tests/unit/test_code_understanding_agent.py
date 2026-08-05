@@ -591,6 +591,40 @@ def test_target_discovery_uses_runtime_modules_and_prefers_business_services() -
     } >= {("app.routes.auth", "app.services.auth")}
 
 
+def test_target_dependencies_only_include_real_collaborators() -> None:
+    context = CodeUnderstandingContext(
+        project_id=uuid.uuid4(),
+        dependency_run_id=uuid.uuid4(),
+        files=[SourceFileContext(
+            path="app/users.py",
+            language="python",
+            content=(
+                "import json\n"
+                "from datetime import datetime\n"
+                "from fastapi import HTTPException\n"
+                "from app.models import User\n"
+                "def create_user(db, hasher, payload: dict):\n"
+                "    names = []\n"
+                "    names.append(str(payload.get('name', '')).strip())\n"
+                "    created_at = datetime.utcnow()\n"
+                "    json.dumps(payload)\n"
+                "    if not names:\n"
+                "        raise HTTPException(status_code=400)\n"
+                "    user = User(name=names.pop(), created_at=created_at)\n"
+                "    user.password = hasher.hash(payload['password'])\n"
+                "    db.add(user)\n"
+                "    db.commit()\n"
+                "    return user\n"
+            ),
+        )],
+    )
+
+    result = CodeUnderstandingAgent().analyze(context)
+
+    target = next(item for item in result.test_targets if item.symbol == "create_user")
+    assert target.dependencies == ["HTTPException", "User", "add", "commit", "hash"]
+
+
 def test_target_discovery_preserves_same_named_methods_by_owner() -> None:
     context = CodeUnderstandingContext(
         project_id=uuid.uuid4(),

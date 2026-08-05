@@ -41,6 +41,7 @@ from app.services.code_understanding.code_understanding_service import (
     InvalidSourcePathError,
     ProjectNotFoundError,
 )
+from app.services.code_understanding.public_artifact import public_pipeline_result
 
 router = APIRouter(tags=["code-understanding"])
 ResultT = TypeVar("ResultT")
@@ -220,7 +221,12 @@ def get_latest_pipeline_state(
             else None
         ),
         understanding=(
-            _run_response(understanding_run)
+            _run_response(
+                understanding_run,
+                include_pipeline_artifacts=state.get(
+                    "artifacts_publishable", True
+                ),
+            )
             if understanding_run is not None
             else None
         ),
@@ -262,6 +268,12 @@ def get_latest_code_understanding_run(
             status.HTTP_404_NOT_FOUND, "Code-understanding run not found"
         )
     return _run_response(run)
+
+
+@router.get(
+    "/projects/{project_id}/generated-test-cases/latest",
+    response_model=TestGenerationResponse,
+)
 def get_latest_generated_test_cases(
     project_id: uuid.UUID,
     service: CodeUnderstandingServiceDependency,
@@ -288,11 +300,19 @@ def get_latest_verification_results(
     return TestVerificationResponse.model_validate(verification)
 
 
-def _run_response(run) -> CodeUnderstandingResponse:
+def _run_response(
+    run, *, include_pipeline_artifacts: bool = True
+) -> CodeUnderstandingResponse:
     metadata = _retry_metadata(run)
-    result = dict(run.result) if isinstance(run.result, dict) else run.result
+    result = public_pipeline_result(run.result)
     if isinstance(result, dict):
-        result.pop("quality_checkpoint", None)
+        if not include_pipeline_artifacts or run.status != "completed":
+            for key in (
+                "test_generation", "test_verification",
+                "quality_evaluation", "quality_optimization",
+                "runtime_execution_plan",
+            ):
+                result.pop(key, None)
     return CodeUnderstandingResponse(
         run_id=run.id,
         status=run.status,
