@@ -77,13 +77,19 @@ class RuntimeValidationService:
         source_run = (
             self._code_runs.get_by_id(code_understanding_run_id)
             if code_understanding_run_id is not None
-            else self._code_runs.get_latest_completed_by_project_id(project_id)
+            else (
+                self._code_runs.get_latest_completed_by_project_id(project_id)
+                or self._code_runs.get_latest_by_project_id(project_id)
+            )
         )
         if source_run is None or source_run.project_id != project_id:
             raise RuntimeSourceRunNotFoundError("Stage 6 source run not found")
-        if source_run.status != CodeUnderstandingStatus.COMPLETED and not (
-            source_run.status == CodeUnderstandingStatus.RUNNING
-            and source_run.failed_stage == "runtime_validation"
+        if (
+            source_run.status != CodeUnderstandingStatus.COMPLETED
+            and not (
+                source_run.status in (CodeUnderstandingStatus.RUNNING, CodeUnderstandingStatus.FAILED)
+                and source_run.failed_stage == "runtime_validation"
+            )
         ):
             raise RuntimeArtifactNotReadyError("Stage 6 source run is not completed")
 
@@ -171,6 +177,8 @@ class RuntimeValidationService:
                 run, results=outcome.results, summary=outcome.summary,
                 duration_ms=outcome.duration_ms,
             )
+            if source_run.status != CodeUnderstandingStatus.COMPLETED:
+                self._code_runs.complete(source_run, dict(source_run.result or {}))
             return run
         except Exception as error:
             self._runtime_runs.fail(run, str(error))

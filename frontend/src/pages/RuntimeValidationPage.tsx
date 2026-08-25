@@ -108,7 +108,13 @@ export function RuntimeValidationPage() {
     if (!validateBaseUrl(normalizedUrl)) { setError('Enter a valid HTTP or HTTPS base URL.'); return }
     if (!understandingRunId) { setError('Repository analysis must complete before runtime validation can run.'); return }
     setStarting(true); setError(''); setReport(null); setRun(null); setPollFailures(0); setSelectedResultId('')
-    try { const nextRun = await api.startRuntimeValidation(id, understandingRunId, normalizedUrl); setRun(nextRun); if (TERMINAL_STATUSES.has(nextRun.status)) await loadReport(nextRun.run_id); else await pollRun(nextRun.run_id) }
+    try {
+      const nextRun = await api.startRuntimeValidation(id, understandingRunId, normalizedUrl)
+      sessionStorage.setItem(`testforge-runtime-run:${id}`, nextRun.run_id)
+      setRun(nextRun)
+      if (TERMINAL_STATUSES.has(nextRun.status)) await loadReport(nextRun.run_id)
+      else await pollRun(nextRun.run_id)
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Runtime validation could not be started. Confirm that the target application is reachable and try again.') }
     finally { setStarting(false) }
   }

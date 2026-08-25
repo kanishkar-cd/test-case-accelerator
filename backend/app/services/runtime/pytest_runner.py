@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import json
 import logging
@@ -33,8 +34,9 @@ class PytestRunner:
         command = [
             sys.executable, "-m", "pytest", str(test_file.name), "-q", "-s",
             f"--junitxml={junit_path}",
-            "--cov", "--cov-report=json:coverage.json",
         ]
+        if importlib.util.find_spec("pytest_cov") is not None:
+            command.extend(["--cov", "--cov-report=json:coverage.json"])
         environment = {
             key: value for key, value in os.environ.items()
             if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
